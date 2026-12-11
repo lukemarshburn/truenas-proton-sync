@@ -17,6 +17,9 @@ echo "== pass round trip with the generated key"
 docker run --rm -v "$WORK/config:/config" "$IMAGE" sh -c \
   'printf "secret-123" | pass insert -m -f smoke/test >/dev/null && pass show smoke/test | grep -q secret-123 && pass rm -f smoke/test >/dev/null && echo ok'
 
+echo "== unit tests"
+docker run --rm "$IMAGE" python tests/test_batches.py
+
 echo "== e2e suite inside the image (fake Proton backend)"
 docker run --rm "$IMAGE" python tests/e2e.py | grep -v "INFO:"
 

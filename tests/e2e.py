@@ -5,6 +5,7 @@ Usage: python tests/e2e.py   (needs fastapi, uvicorn, croniter, qrcode, watchdog
 """
 import http.cookiejar
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -51,7 +52,7 @@ env = os.environ.copy()
 env.update({
     "CONFIG_DIR": str(cfg), "PROTON_DRIVE_BIN": str(fake_bin), "FAKE_PD_ROOT": str(fake_root),
     "SOURCE_ROOTS": str(work / "mnt"), "RESTORE_ROOT": str(restore), "PORT": str(PORT),
-    "FAKE_PD_LOGIN_DELAY": "2", "CHUNK_MAX_FILES": "2",
+    "FAKE_PD_LOGIN_DELAY": "2", "CHUNK_MAX_FILES": "2", "FOLDER_BATCH": "60", "ACTIVITY_POLL": "0.2",
 })
 server = subprocess.Popen(
     [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT)],
@@ -230,6 +231,35 @@ try:
     assert call("GET", "/api/state")["tasks"][0]["last_verify"]
     print("verify OK (skipped identical:", r["files_skipped"], ")")
 
+    # --- many folders: batched creation, live progress from the CLI log, warnings surfaced
+    for a in range(8):
+        for b in range(30):
+            (src / "big" / f"a{a}" / f"b{b}").mkdir(parents=True)
+        (src / "big" / f"a{a}" / "b0" / "f.txt").write_text(str(a))
+    fake_bin.write_text(f"#!/bin/sh\nFAKE_PD_SLOW=0.03 FAKE_PD_WARN=1 exec {sys.executable} "
+                        f"{HERE / 'fake_proton_drive.py'} \"$@\"\n")
+    m = calls_mark()
+    run_id = call("POST", f"/api/tasks/{tid}/run", {"kind": "backup"})["run_id"]
+    live_seen = set()
+    for _ in range(300):
+        cur = call("GET", "/api/state")["current"]
+        if cur and cur["id"] == run_id and cur.get("current"):
+            live_seen.add(cur["current"])
+        if not cur:
+            break
+        time.sleep(0.1)
+    r = wait_run(run_id)
+    assert r["status"] == "success", (r, call("GET", f"/api/runs/{run_id}/log"))
+    for a in range(8):
+        assert (dest / "big" / f"a{a}" / "b29").is_dir() and (dest / "big" / f"a{a}" / "b0" / "f.txt").exists()
+    skeleton_calls = [u for u in uploads_since(m) if "-t" in u and "skip" in u]
+    assert len(skeleton_calls) >= 4, len(skeleton_calls)  # 249 folders / FOLDER_BATCH=60
+    log = call("GET", f"/api/runs/{run_id}/log")
+    assert "folder operation(s)" in log and "proton WARN" in log, log[-1500:]
+    assert any(re.search(r"\d+/\d+ folders · ", s) for s in live_seen), live_seen
+    fake_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
+    print(f"batched folders OK: {len(skeleton_calls)} folder batches, live: {[s for s in sorted(live_seen) if 'folders' in s or 'files ·' in s][:4]}")
+
     # --- restore
     rid = call("POST", "/api/restore", {"remote_path": "/my-files/NAS Backup/data/docs",
                                         "local_target": str(restore / "r1")})["run_id"]
@@ -244,7 +274,7 @@ try:
         "name", "local_path", "remote_path", "excludes", "file_strategy", "skip_thumbnails",
         "watch", "watch_delay", "verify_days", "enabled")}, "schedule": "0 4 1 1 *"})
     st = call("GET", "/api/state")
-    assert st["tasks"][0]["next_run"] > time.time() + 3600 and st["tasks"][0]["synced_files"] >= 9, st["tasks"][0]
+    assert st["tasks"][0]["next_run"] > time.time() + 3600 and st["tasks"][0]["synced_files"] >= 17, st["tasks"][0]
     call("PUT", "/api/settings", {"notify_url": "", "notify_on": {"failure": True, "auth": True, "success": False}})
     call("POST", "/api/settings/test-notify", {"notify_url": ""}, expect=400)
 

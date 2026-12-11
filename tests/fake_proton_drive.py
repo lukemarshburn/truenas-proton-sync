@@ -16,6 +16,18 @@ FAIL = os.environ.get("FAKE_PD_FAIL", "")  # substring: files whose name contain
 CALLS = ROOT / ".calls"
 
 
+def sdk_log(level, msg):
+    d = os.environ.get("PROTON_DRIVE_CACHE_DIR")
+    if not d:
+        return
+    Path(d).mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    with open(Path(d) / "proton-drive.log", "a") as fh:
+        fh.write(f"{ts} {level} [sdk] {msg}\n")
+    if os.environ.get("FAKE_PD_SLOW"):
+        time.sleep(float(os.environ["FAKE_PD_SLOW"]))
+
+
 def out(o):
     print(json.dumps(o))
 
@@ -78,6 +90,7 @@ def upload(args):
     def up(local: Path, into: Path):
         target = into / local.name
         if local.is_dir():
+            sdk_log("INFO", f"Creating folder in {into.name}")
             if target.exists():
                 if dstrat == "merge":
                     pass
@@ -91,6 +104,9 @@ def upload(args):
             for c in sorted(local.iterdir()):
                 up(c, target)
             return
+        sdk_log("INFO", f"Getting file uploader for parent {into.name}")
+        if os.environ.get("FAKE_PD_WARN"):
+            sdk_log("WARN", "POST /drive/v2/volumes/abc/files: Too many requests, retrying")
         if FAIL and FAIL in local.name:
             s.failures.append({"name": local.name, "error": "Simulated failure"}); return
         if target.exists():

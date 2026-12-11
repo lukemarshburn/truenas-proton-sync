@@ -136,6 +136,7 @@ class RunContext:
                              bytes_total=0, bytes_done=0)
         self.upload_started: float | None = None
         self.failures: list[dict] = []
+        self.live: str | None = None
         self._last_flush = 0.0
 
     # logging
@@ -220,8 +221,103 @@ def scan(task: dict, ctx: RunContext, full: bool) -> ScanResult:
     return res
 
 
+# ------------------------------------------------------------------ CLI activity
+ACTIVITY_POLL = float(os.environ.get("ACTIVITY_POLL", "2"))
+LOG_LINE = re.compile(r"^\S+\s+(DEBUG|INFO|WARN|WARNING|ERROR)\s+(?:\[[^\]]*\]\s*)?(.*)$")
+
+
+class CliActivity(threading.Thread):
+    """Follows the Proton CLI's own log file while a command runs.
+
+    In --json mode the CLI prints nothing until it exits, but its log gets one
+    INFO line per folder created / file started, plus WARN lines for rate
+    limiting and network retries. We count those for live progress and copy
+    warnings into the run log.
+    """
+
+    def __init__(self, ctx: "RunContext", label: str, total: int | None, unit: str):
+        super().__init__(daemon=True)
+        self.ctx, self.label, self.total, self.unit = ctx, label, total, unit
+        self.path = Path(os.environ.get("PROTON_DRIVE_CACHE_DIR", config.CONFIG_DIR / "proton-drive")) / "proton-drive.log"
+        self.stop_event = threading.Event()
+        self.folders = 0
+        self.files = 0
+        self.last_activity = time.time()
+        self.warned_stall = False
+        self._seen_warn: dict[str, int] = {}
+        try:
+            self.offset = self.path.stat().st_size
+        except OSError:
+            self.offset = 0
+
+    def run(self) -> None:
+        buf = ""
+        while not self.stop_event.wait(ACTIVITY_POLL):
+            buf = self._poll(buf)
+            self._report()
+        self._poll(buf)
+
+    def _poll(self, buf: str) -> str:
+        try:
+            size = self.path.stat().st_size
+            if size < self.offset:  # rotated
+                self.offset = 0
+            if size == self.offset:
+                return buf
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                data = f.read(4_000_000)
+                self.offset += len(data)
+        except OSError:
+            return buf
+        buf += data.decode("utf-8", "replace")
+        *lines, buf = buf.split("\n")
+        for line in lines:
+            self.last_activity = time.time()
+            m = LOG_LINE.match(line.strip())
+            if not m:
+                continue
+            level, msg = m.groups()
+            if msg.startswith("Creating folder in"):
+                self.folders += 1
+            elif msg.startswith("Getting file uploader") or msg.startswith("Getting file revision uploader"):
+                self.files += 1
+            elif level in ("WARN", "WARNING", "ERROR"):
+                key = re.sub(r"[0-9a-zA-Z_-]{20,}|\d+", "#", msg)[:120]
+                n = self._seen_warn.get(key, 0) + 1
+                self._seen_warn[key] = n
+                if n <= 3:
+                    self.ctx.log(f"  proton {level}: {msg[:400]}")
+                elif n in (10, 100, 1000):
+                    self.ctx.log(f"  proton {level} (x{n}): {msg[:200]}")
+        return buf
+
+    def _report(self) -> None:
+        idle = time.time() - self.last_activity
+        done = self.folders if self.unit == "folders" else self.files
+        parts = [self.label]
+        if self.total:
+            parts.append(f"{min(done, self.total):,}/{self.total:,} {self.unit}")
+        elif done:
+            parts.append(f"{done:,} {self.unit}")
+        parts.append("active" if idle < 10 else f"no activity for {int(idle)}s")
+        self.ctx.live = " · ".join(parts)
+        self.ctx.progress(current=self.ctx.live)
+        if idle > 600 and not self.warned_stall:
+            self.warned_stall = True
+            self.ctx.log("WARN Proton CLI has logged nothing for 10 minutes; it may be stuck or rate limited")
+        elif idle < 10:
+            self.warned_stall = False
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.join(5)
+        self.ctx.live = None
+
+
 # ------------------------------------------------------------------ CLI calls
-def _run_cli(ctx: RunContext, args: list[str]) -> tuple[int, dict | None, str]:
+def _run_cli(ctx: RunContext, args: list[str], label: str = "", total: int | None = None,
+             unit: str = "files") -> tuple[int, dict | None, str]:
     """Run a CLI command, stream output to the log, return (rc, json summary, raw)."""
     ctx.check_cancel()
     cmd = [config.PROTON_DRIVE_BIN, *args]
@@ -238,14 +334,21 @@ def _run_cli(ctx: RunContext, args: list[str]) -> tuple[int, dict | None, str]:
         text=True, env=cli._env(), start_new_session=True, errors="replace",
     )
     ctx.proc = proc
+    mon = CliActivity(ctx, label or args[1], total, unit)
+    mon.start()
     lines = []
-    assert proc.stdout
-    for line in proc.stdout:
-        lines.append(line)
-        if not line.lstrip().startswith("{"):
-            ctx.log("  " + line.rstrip())
-    rc = proc.wait()
-    ctx.proc = None
+    try:
+        assert proc.stdout
+        for line in proc.stdout:
+            lines.append(line)
+            if not line.lstrip().startswith("{"):
+                ctx.log("  " + line.rstrip())
+        rc = proc.wait()
+    finally:
+        mon.stop()
+        ctx.proc = None
+    if unit == "folders" and mon.folders:
+        ctx.log(f"  {mon.folders:,} folder operation(s)")
     raw = "".join(lines)
     if ctx.cancel_event.is_set():
         raise Cancelled()
@@ -268,7 +371,7 @@ def _short(a: str) -> str:
 
 
 def _skeleton_upload(ctx: RunContext, tops: list[str], descendants: set[str], remote_parent: str,
-                     local_root: str) -> bool:
+                     label: str = "creating folders") -> bool:
     """Create folders remotely by uploading an empty directory tree with merge."""
     tmp = Path(config.TMP_DIR) / f"skel-{ctx.run_id}-{int(time.time() * 1000)}"
     try:
@@ -276,7 +379,8 @@ def _skeleton_upload(ctx: RunContext, tops: list[str], descendants: set[str], re
             (tmp / d).mkdir(parents=True, exist_ok=True)
         args = [str(tmp / t) for t in tops]
         rc, summary, raw = _run_cli(ctx, ["filesystem", "upload", "--json", "-d", "merge", "-f", "skip", "-t",
-                                          *args, remote_parent])
+                                          *args, remote_parent],
+                                     label=label, total=len(descendants), unit="folders")
         ok = rc == 0 and (summary is None or summary.get("failedItems", 0) == 0)
         if not ok:
             ctx.log(f"ERROR creating folders under {remote_parent}: "
@@ -295,26 +399,80 @@ def ensure_remote_root(ctx: RunContext, task: dict) -> None:
     parts = rest.split("/")
     ctx.log(f"Ensuring remote folder {remote} exists")
     descendants = {"/".join(parts[: i + 1]) for i in range(len(parts))}
-    if not _skeleton_upload(ctx, [parts[0]], descendants, section, ""):
+    if not _skeleton_upload(ctx, [parts[0]], descendants, section, "preparing remote folder"):
         raise RuntimeError(f"Could not create remote folder {remote}")
 
 
+FOLDER_BATCH = int(os.environ.get("FOLDER_BATCH", "150"))
+
+
+def plan_folder_batches(new_dirs: set[str], limit: int = FOLDER_BATCH) -> list[tuple[str, list[str], set[str]]]:
+    """Split new folders into (remote parent, tops, folders) batches of at most ~limit folders.
+
+    Every batch's parent either already exists or is created by an earlier
+    batch. A subtree bigger than the limit is split: its root goes out alone
+    (shallow) and its children become tops of later batches.
+    """
+    def parent_of(d: str) -> str:
+        return d.rsplit("/", 1)[0] if "/" in d else ""
+
+    children: dict[str, list[str]] = {}
+    for d in new_dirs:
+        children.setdefault(parent_of(d), []).append(d)
+    size: dict[str, int] = {}
+    for d in sorted(new_dirs, key=lambda x: x.count("/"), reverse=True):
+        size[d] = 1 + sum(size[c] for c in children.get(d, []))
+
+    def subtree(t: str) -> set[str]:
+        out, stack = set(), [t]
+        while stack:
+            x = stack.pop()
+            out.add(x)
+            stack.extend(children.get(x, []))
+        return out
+
+    batches: list[tuple[str, list[str], set[str]]] = []
+    queue = sorted(d for d in new_dirs if parent_of(d) not in new_dirs)
+    while queue:
+        by_parent: dict[str, list[str]] = {}
+        for t in queue:
+            by_parent.setdefault(parent_of(t), []).append(t)
+        queue = []
+        for parent in sorted(by_parent):
+            cur_tops, cur_dirs = [], set()
+            for t in sorted(by_parent[parent]):
+                if size[t] > limit:
+                    batches.append((parent, [t], {t}))
+                    queue.extend(children.get(t, []))
+                    continue
+                if cur_tops and len(cur_dirs) + size[t] > limit:
+                    batches.append((parent, cur_tops, cur_dirs))
+                    cur_tops, cur_dirs = [], set()
+                cur_tops.append(t)
+                cur_dirs |= subtree(t)
+            if cur_tops:
+                batches.append((parent, cur_tops, cur_dirs))
+    return batches
+
+
 def create_remote_dirs(ctx: RunContext, task: dict, new_dirs: set[str]) -> set[str]:
-    """Create new remote folders. Returns the set that was created OK."""
+    """Create new remote folders in batches, recording each batch as it completes."""
     created: set[str] = set()
-    tops = sorted(d for d in new_dirs if d and (d.rsplit("/", 1)[0] if "/" in d else "") not in new_dirs)
-    by_parent: dict[str, list[str]] = {}
-    for t in tops:
-        by_parent.setdefault(t.rsplit("/", 1)[0] if "/" in t else "", []).append(t)
-    for parent, group in by_parent.items():
-        for i in range(0, len(group), 200):
-            ctx.check_cancel()
-            batch = group[i:i + 200]
-            desc = {d for d in new_dirs if any(d == t or d.startswith(t + "/") for t in batch)}
-            ctx.progress(phase="creating folders", current=f"{len(desc)} folder(s) in /{parent}")
-            # Skeleton path must end with the real folder name, so mirror the rel path.
-            if _skeleton_upload(ctx, batch, desc, remote_for(task, parent), ""):
-                created |= desc
+    failed_roots: list[str] = []
+    batches = plan_folder_batches(new_dirs)
+    total = len(new_dirs)
+    ctx.log(f"Creating {total:,} remote folder(s) in {len(batches)} batch(es)")
+    for parent, tops, dirs in batches:
+        ctx.check_cancel()
+        if any(parent == f or parent.startswith(f + "/") for f in failed_roots):
+            continue  # parent failed, so this would fail too
+        label = f"creating folders ({len(created):,}/{total:,} done)"
+        ctx.progress(phase="creating folders", current=label)
+        if _skeleton_upload(ctx, tops, dirs, remote_for(task, parent), label):
+            created |= dirs
+            db.mark_dirs(task["id"], dirs)
+        else:
+            failed_roots.extend(tops)
     return created
 
 
@@ -343,14 +501,14 @@ def upload_chunks(ctx: RunContext, task: dict, files: list[tuple[str, str, int, 
             ctx.check_cancel()
             names = [f[1] for f in ch]
             desc = names[0] if len(names) == 1 else f"{names[0]} +{len(names) - 1} more"
-            ctx.progress(phase="retrying" if retry_round else "uploading",
-                         current=f"{d + '/' if d else ''}{desc} ({human_bytes(sum(f[2] for f in ch))})")
+            batch_label = f"{d + '/' if d else ''}{desc} ({human_bytes(sum(f[2] for f in ch))})"
+            ctx.progress(phase="retrying" if retry_round else "uploading", current=batch_label)
             args = ["filesystem", "upload", "--json", "-f", strategy, "-d", "merge"]
             if skip_thumbnails:
                 args.append("-t")
             args += [str(root / d / f[1]) if d else str(root / f[1]) for f in ch]
             args.append(remote_for(task, d))
-            rc, summary, raw = _run_cli(ctx, args)
+            rc, summary, raw = _run_cli(ctx, args, label=batch_label, total=len(ch), unit="files")
             fail_names: dict[str, str] = {}
             if summary is None:
                 err = raw.strip()[-300:] or f"exit code {rc}"
@@ -414,9 +572,7 @@ def run_backup(ctx: RunContext, full: bool = False) -> str:
         db.mark_dirs(tid, [""])
         new_dirs.discard("")
     if new_dirs:
-        ctx.log(f"Creating {len(new_dirs):,} remote folder(s)")
         created = create_remote_dirs(ctx, task, new_dirs)
-        db.mark_dirs(tid, created)
         missing = new_dirs - created
         if missing:
             ctx.log(f"WARN {len(missing)} folder(s) could not be created; their files will be retried next run")

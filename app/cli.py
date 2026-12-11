@@ -101,6 +101,46 @@ def list_folder(path: str) -> list[dict]:
     return result
 
 
+def _parse_time(v) -> float | None:
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return v / 1000 if v > 1e11 else float(v)
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def list_remote_files(path: str, timeout: float = 600) -> dict[str, dict]:
+    """name -> {size, mtime, sha1} for the files directly inside a remote folder."""
+    items = run_json(["filesystem", "list", path], timeout=timeout) or []
+    out = {}
+    for node in items:
+        if node.get("type") != "file":
+            continue
+        rev = node.get("activeRevision") or {}
+        digests = rev.get("claimedDigests") or {}
+        out[node_name(node)] = {
+            "size": rev.get("claimedSize"),
+            "mtime": _parse_time(rev.get("claimedModificationTime")),
+            "sha1": (digests.get("sha1") or "").lower() or None,
+        }
+    return out
+
+
+def list_folder_names(path: str, timeout: float = 600) -> set[str] | None:
+    """Names of child folders, or None if the folder itself doesn't exist."""
+    try:
+        items = run_json(["filesystem", "list", path, "-t", "folder"], timeout=timeout) or []
+    except CliError as e:
+        if "not found" in str(e).lower() or "does not exist" in str(e).lower():
+            return None
+        raise
+    return {node_name(n) for n in items}
+
+
 def check_auth() -> dict:
     """Returns {'state': 'ok'|'logged_out'|'error', 'detail': str}."""
     try:

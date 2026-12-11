@@ -226,10 +226,10 @@ function taskCard(t) {
   let prog = "";
   if (running) {
     const pct = running.bytes_total ? Math.min(100, (100 * running.bytes_done) / running.bytes_total) : 0;
-    const indet = ["scanning", "preparing", "creating folders", "waiting to retry"].includes(running.phase) || !running.files_total;
+    const indet = ["scanning", "preparing", "creating folders", "checking Proton", "waiting to retry"].includes(running.phase) || !running.files_total;
     prog = `<div class="progress">
       <div class="bar ${indet ? "indet" : ""}"><div style="width:${pct}%"></div></div>
-      <div class="row"><span><b>${esc(running.phase || "")}</b>${running.files_total ? ` · ${fmtNum(running.files_done)} / ${fmtNum(running.files_total)} files · ${fmtBytes(running.bytes_done)} / ${fmtBytes(running.bytes_total)}` : ""}${running.files_failed ? ` · <span class="s-err">${fmtNum(running.files_failed)} failed</span>` : ""}</span>
+      <div class="row"><span><b>${esc(running.phase || "")}</b>${running.files_total ? ` · ${fmtNum(running.files_done)} / ${fmtNum(running.files_total)} files · ${fmtBytes(running.bytes_done)} / ${fmtBytes(running.bytes_total)}` : ""}${running.files_skipped ? ` · ${fmtNum(running.files_skipped)} already on Proton` : ""}${running.files_failed ? ` · <span class="s-err">${fmtNum(running.files_failed)} failed</span>` : ""}</span>
       <span>${running.rate ? `${fmtBytes(running.rate)}/s · ETA ${fmtDur(running.eta)}` : ""}</span></div>
       <div class="current">${esc(running.current || "")}</div></div>`;
   }

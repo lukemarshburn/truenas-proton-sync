@@ -110,7 +110,12 @@ def upload(args):
         if FAIL and FAIL in local.name:
             s.failures.append({"name": local.name, "error": "Simulated failure"}); return
         if target.exists():
-            if sha1(target) == sha1(local):
+            # Like the real CLI: only skips when Proton has a stored SHA-1 that matches exactly.
+            nodigest = set(filter(None, os.environ.get("FAKE_PD_NODIGEST", "").split(",")))
+            stored = None if target.name in nodigest else sha1(target)
+            if os.environ.get("FAKE_PD_SHA_UPPER") and stored:
+                stored = stored.upper()
+            if stored == sha1(local):
                 s.skipped.append(local.name); return
             if fstrat not in ("create-new-revision", "replace"):
                 s.failures.append({"name": local.name, "error": "Name conflict (file) already exists"}); return
@@ -179,17 +184,38 @@ def main():
     if not logged_in():
         need_login()
     if cmd[0] in ("filesystem", "fs") and cmd[1] in ("list", "ls"):
-        p = [a for a in argv[2:] if not a.startswith("-")][0]
+        rest = argv[2:]
+        only = None
+        if "-t" in rest:
+            only = rest[rest.index("-t") + 1]
+            rest = rest[:rest.index("-t")] + rest[rest.index("-t") + 2:]
+        p = [a for a in rest if not a.startswith("-")][0]
         if p.strip("/") == "":
             out([{"path": f"/{s}"} for s in SECTIONS]); return
         d = rpath(p)
+        if not d.is_dir():
+            print(f"Node not found: {d.name}", file=sys.stderr)
+            sys.exit(1)
+        nodigest = set(filter(None, os.environ.get("FAKE_PD_NODIGEST", "").split(",")))
         items = []
         for c in sorted(d.iterdir()):
             if c.name.startswith("."):
                 continue
-            items.append({"uid": c.name, "name": {"ok": True, "value": c.name},
-                          "type": "folder" if c.is_dir() else "file",
-                          "activeRevision": None if c.is_dir() else {"claimedSize": c.stat().st_size}})
+            kind = "folder" if c.is_dir() else "file"
+            if only and kind != only:
+                continue
+            rev = None
+            if kind == "file":
+                st = c.stat()
+                digest = sha1(c)
+                if os.environ.get("FAKE_PD_SHA_UPPER"):
+                    digest = digest.upper()
+                rev = {"claimedSize": st.st_size,
+                       "claimedModificationTime": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(st.st_mtime))
+                       + f".{int(st.st_mtime * 1000) % 1000:03d}Z",
+                       "claimedDigests": None if c.name in nodigest else {"sha1": digest, "sha1Verified": False}}
+            items.append({"uid": c.name, "name": {"ok": True, "value": c.name}, "type": kind,
+                          "activeRevision": rev})
         out(items); return
     if cmd[0] in ("filesystem", "fs") and cmd[1] in ("upload", "up"):
         return upload(argv[2:])

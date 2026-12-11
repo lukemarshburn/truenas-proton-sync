@@ -30,8 +30,9 @@ It's built on Proton's **official Proton Drive CLI** (the same SDK as Proton's o
 
 1. Walk the local folder (stat only) and compare size + mtime with the state DB.
 2. Create missing Proton folders in one call by uploading an empty "skeleton" tree (`--folder-conflict-strategy merge`).
-3. Upload new and changed files in batches (`create-new-revision`). Proton skips files with an identical SHA-1.
-4. Retry failures once after 30 s. A file whose thumbnail fails is retried without a thumbnail.
+3. For folders that already existed on Proton, list them first and skip files that are already there. A file counts as already there if the size and modification date match, or, when the dates differ, if Proton's stored SHA-1 matches (compared case-insensitively). This lets the app pick up a Proton Drive you've already filled from another app without re-uploading it.
+4. Upload new and changed files in batches (`create-new-revision`), so a changed file becomes a new Proton version.
+5. Retry failures once after 30 s. A file whose thumbnail fails is retried without a thumbnail.
 
 Sign-in uses Proton's device-login page. The UI shows a link and a QR code, and you sign in on proton.me with your password and 2FA. The CLI keeps the session in a `pass`/GPG store in `/config` and refreshes it automatically. If the session ever expires, runs stop with **Sign-in needed** and you get a notification.
 

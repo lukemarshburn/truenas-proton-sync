@@ -137,6 +137,10 @@ class Scheduler:
                 if not message:
                     if kind == "preview":
                         message = f"{c['files_total']:,} files ({engine.human_bytes(c['bytes_total'])}) would upload"
+                    elif kind in ("backup", "verify"):
+                        message = (f"{ctx.uploaded:,} uploaded ({engine.human_bytes(ctx.uploaded_bytes)})"
+                                   + (f", {c['files_skipped']:,} already on Proton" if c["files_skipped"] else "")
+                                   + (f", {c['files_failed']:,} failed" if c["files_failed"] else ""))
                     else:
                         message = (f"{c['files_done']:,} files, {engine.human_bytes(c['bytes_done'])}"
                                    + (f", {c['files_failed']:,} failed" if c["files_failed"] else ""))

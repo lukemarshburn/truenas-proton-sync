@@ -161,7 +161,8 @@ try:
     assert not (fake_root / "my-files" / "NAS Backup").exists()
     print("preview OK")
 
-    # --- first backup
+    # --- first backup (remote folder is new, so nothing needs comparing)
+    m = calls_mark()
     r = wait_run(call("POST", f"/api/tasks/{tid}/run", {"kind": "backup"})["run_id"])
     print("first backup:", r["status"], r["message"])
     assert r["status"] == "success", call("GET", f"/api/runs/{r['id']}/log")
@@ -173,6 +174,8 @@ try:
     assert not (dest / ".DS_Store").exists() and not (dest / "cache" / "x.tmp").exists()
     assert (dest / "cache" / "keep.dat").exists()
     assert r["files_done"] == 7 and r["files_failed"] == 0
+    first_lists = [l for l in (fake_root / ".calls").read_text().splitlines()[m:] if '"list"' in l]
+    assert not any("NAS Backup/data" in l for l in first_lists), first_lists
 
     # --- second backup: nothing to do, zero upload calls
     m = calls_mark()
@@ -259,6 +262,50 @@ try:
     assert any(re.search(r"\d+/\d+ folders · ", s) for s in live_seen), live_seen
     fake_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
     print(f"batched folders OK: {len(skeleton_calls)} folder batches, live: {[s for s in sorted(live_seen) if 'folders' in s or 'files ·' in s][:4]}")
+
+    # --- existing files on Proton (uploaded by another app): recognised, not re-uploaded
+    adopt_src = work / "mnt" / "tank" / "adopt"
+    adopt_dst = fake_root / "my-files" / "Existing"
+    (adopt_src / "sub").mkdir(parents=True)
+    (adopt_src / "newsub").mkdir()
+    (adopt_dst / "sub").mkdir(parents=True)
+    for n, body in {"same.txt": "same", "touched.txt": "touched", "nodigest.txt": "nodig",
+                    "differ.txt": "AAAA", "new.txt": "new"}.items():
+        (adopt_src / n).write_text(body)
+    (adopt_src / "sub" / "deep.txt").write_text("deep")
+    (adopt_src / "newsub" / "x.txt").write_text("x")
+    shutil.copy2(adopt_src / "same.txt", adopt_dst / "same.txt")            # same size+date
+    shutil.copy2(adopt_src / "sub" / "deep.txt", adopt_dst / "sub" / "deep.txt")
+    (adopt_dst / "touched.txt").write_text("touched")                        # same content, new date
+    (adopt_dst / "nodigest.txt").write_text("nodig")                         # same content, no SHA-1
+    (adopt_dst / "differ.txt").write_text("BBBB")                            # same size, other content
+    os.utime(adopt_dst / "touched.txt", (1_600_000_000, 1_600_000_000))
+    os.utime(adopt_dst / "nodigest.txt", (1_600_000_000, 1_600_000_000))
+    os.utime(adopt_dst / "differ.txt", (1_600_000_000, 1_600_000_000))
+    fake_bin.write_text(f"#!/bin/sh\nFAKE_PD_SHA_UPPER=1 FAKE_PD_NODIGEST=nodigest.txt exec {sys.executable} "
+                        f"{HERE / 'fake_proton_drive.py'} \"$@\"\n")
+    t_adopt = call("POST", "/api/tasks", {"name": "Adopt", "local_path": str(adopt_src),
+                                          "remote_path": "/my-files/Existing", "schedule": "manual"})
+    m = calls_mark()
+    r = wait_run(call("POST", f"/api/tasks/{t_adopt['id']}/run", {"kind": "backup"})["run_id"])
+    log = call("GET", f"/api/runs/{r['id']}/log")
+    assert r["status"] == "success", (r, log)
+    sent = {Path(a).name for u in uploads_since(m) for a in u if a.startswith(str(adopt_src))}
+    assert sent == {"nodigest.txt", "differ.txt", "new.txt", "x.txt"}, sent
+    assert "same.txt" not in sent and "touched.txt" not in sent and "deep.txt" not in sent, sent
+    lists = [json.loads(l) for l in (fake_root / ".calls").read_text().splitlines()[m:] if '"list"' in l]
+    assert not any(a.endswith("/newsub") for l in lists for a in l), lists  # new folder: no lookup needed
+    assert r["files_skipped"] == 3 and "already on Proton" in r["message"], r
+    assert "1 content differs" in log and "1 no fingerprint on Proton and date differs" in log, log
+    assert (adopt_dst / "differ.txt").read_text() == "AAAA" and (adopt_dst / "newsub" / "x.txt").exists()
+    first_msg = r["message"]
+    # second run: nothing listed, nothing uploaded
+    m = calls_mark()
+    r = wait_run(call("POST", f"/api/tasks/{t_adopt['id']}/run", {"kind": "backup"})["run_id"])
+    assert r["files_total"] == 0 and calls_mark() == m, (r, calls_mark() - m)
+    fake_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
+    call("DELETE", f"/api/tasks/{t_adopt['id']}")
+    print(f"existing files OK: '{first_msg}', uploaded only {sorted(sent)}")
 
     # --- restore
     rid = call("POST", "/api/restore", {"remote_path": "/my-files/NAS Backup/data/docs",

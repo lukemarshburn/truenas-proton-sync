@@ -15,6 +15,7 @@ A backup run works like this:
 
 Nothing is ever deleted or trashed on Proton Drive in backup mode.
 """
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import stat
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -121,6 +123,7 @@ class ScanResult:
     total_bytes: int = 0
     errors: list[str] = field(default_factory=list)
     excluded: int = 0
+    dirs_with_new: set[str] = field(default_factory=set)  # dirs holding files never synced before
 
 
 class RunContext:
@@ -137,6 +140,9 @@ class RunContext:
         self.upload_started: float | None = None
         self.failures: list[dict] = []
         self.live: str | None = None
+        self.adopted = 0          # matched to existing Proton files by our own pre-check
+        self.uploaded = 0         # actually transferred by the CLI
+        self.uploaded_bytes = 0
         self._last_flush = 0.0
 
     # logging
@@ -213,6 +219,8 @@ def scan(task: dict, ctx: RunContext, full: bool) -> ScanResult:
                 prev = known.get(e.name)
                 if prev is None or prev != (st.st_size, st.st_mtime_ns):
                     res.changed.append((d, e.name, st.st_size, st.st_mtime_ns))
+                    if prev is None:
+                        res.dirs_with_new.add(d)
             # symlinks, sockets, fifos and devices are skipped on purpose
         now = time.time()
         if now - last_report > 1:
@@ -390,17 +398,28 @@ def _skeleton_upload(ctx: RunContext, tops: list[str], descendants: set[str], re
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def ensure_remote_root(ctx: RunContext, task: dict) -> None:
+def ensure_remote_root(ctx: RunContext, task: dict) -> bool:
+    """Create the task's remote folder if needed. Returns True if it already existed."""
     remote = normalize_remote(task["remote_path"])
     section = next(s for s in SECTION_ROOTS if remote.startswith(s))
     rest = remote[len(section):].strip("/")
     if not rest:
-        return
+        return True
+    parent, name = remote.rsplit("/", 1)
+    existed = True
+    try:
+        names = cli.list_folder_names(parent or section)
+        existed = names is not None and name in names
+    except cli.NotLoggedIn:
+        raise
+    except Exception as e:  # noqa: BLE001
+        ctx.log(f"WARN could not check whether {remote} exists ({e}); will compare files with Proton")
     parts = rest.split("/")
-    ctx.log(f"Ensuring remote folder {remote} exists")
+    ctx.log(f"Remote folder {remote} {'already exists' if existed else 'is new'}")
     descendants = {"/".join(parts[: i + 1]) for i in range(len(parts))}
     if not _skeleton_upload(ctx, [parts[0]], descendants, section, "preparing remote folder"):
         raise RuntimeError(f"Could not create remote folder {remote}")
+    return existed
 
 
 FOLDER_BATCH = int(os.environ.get("FOLDER_BATCH", "150"))
@@ -455,12 +474,18 @@ def plan_folder_batches(new_dirs: set[str], limit: int = FOLDER_BATCH) -> list[t
     return batches
 
 
-def create_remote_dirs(ctx: RunContext, task: dict, new_dirs: set[str]) -> set[str]:
-    """Create new remote folders in batches, recording each batch as it completes."""
+def create_remote_dirs(ctx: RunContext, task: dict, new_dirs: set[str], fresh: set[str],
+                       all_fresh: bool = False) -> set[str]:
+    """Create new remote folders in batches, recording each batch as it completes.
+
+    Folders that did not exist on Proton before are added to `fresh`; files in
+    them can be uploaded without first checking Proton for existing copies.
+    """
     created: set[str] = set()
     failed_roots: list[str] = []
     batches = plan_folder_batches(new_dirs)
     total = len(new_dirs)
+    listed: dict[str, set[str] | None] = {}
     ctx.log(f"Creating {total:,} remote folder(s) in {len(batches)} batch(es)")
     for parent, tops, dirs in batches:
         ctx.check_cancel()
@@ -468,78 +493,176 @@ def create_remote_dirs(ctx: RunContext, task: dict, new_dirs: set[str]) -> set[s
             continue  # parent failed, so this would fail too
         label = f"creating folders ({len(created):,}/{total:,} done)"
         ctx.progress(phase="creating folders", current=label)
+        if all_fresh or parent in fresh:
+            new_tops = set(tops)
+        else:
+            if parent not in listed:
+                try:
+                    listed[parent] = cli.list_folder_names(remote_for(task, parent))
+                except cli.NotLoggedIn:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    ctx.log(f"WARN could not list {remote_for(task, parent)}: {e}")
+                    listed[parent] = set(tops)  # unknown: assume they exist, files get checked
+            names = listed[parent] or set()
+            new_tops = {t for t in tops if t.rsplit("/", 1)[-1] not in names}
         if _skeleton_upload(ctx, tops, dirs, remote_for(task, parent), label):
             created |= dirs
             db.mark_dirs(task["id"], dirs)
+            for t in new_tops:
+                fresh |= {d for d in dirs if d == t or d.startswith(t + "/")}
         else:
             failed_roots.extend(tops)
     return created
 
 
+def sha1_file(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def match_existing(local: Path, size: int, mtime_ns: int, remote: dict | None, strict: bool) -> str | None:
+    """Return None if the remote copy is identical (skip upload), else a reason to upload."""
+    if remote is None:
+        return "new"
+    if remote["size"] is not None and remote["size"] != size:
+        return "size differs"
+    if not strict and remote["size"] == size and remote["mtime"] is not None \
+            and abs(remote["mtime"] - mtime_ns / 1e9) < 2:
+        return None
+    if remote["sha1"]:
+        try:
+            return None if sha1_file(local) == remote["sha1"] else "content differs"
+        except OSError as e:
+            return f"unreadable ({e})"
+    return "no fingerprint on Proton and date differs"
+
+
 def upload_chunks(ctx: RunContext, task: dict, files: list[tuple[str, str, int, int]],
-                  skip_thumbnails: bool, retry_round: bool = False) -> list[tuple[str, str, int, int]]:
-    """Upload files grouped per directory. Returns files that failed."""
+                  skip_thumbnails: bool, retry_round: bool = False, check_dirs: set[str] | None = None,
+                  strict: bool = False) -> list[tuple[str, str, int, int]]:
+    """Upload files grouped per directory. Returns files that failed.
+
+    For folders in `check_dirs`, Proton is listed first and files that already
+    exist there unchanged are recorded as synced without being uploaded.
+    """
     root = Path(task["local_path"])
     strategy = "create-new-revision" if task.get("file_strategy", "revision") == "revision" else "replace"
     by_dir: dict[str, list] = {}
     for f in files:
         by_dir.setdefault(f[0], []).append(f)
     failed_out = []
-    for d in sorted(by_dir):
-        group = by_dir[d]
-        chunk, chunk_bytes = [], 0
-        chunks = []
-        for f in group:
-            if chunk and (len(chunk) >= config.CHUNK_MAX_FILES or chunk_bytes + f[2] > config.CHUNK_MAX_BYTES):
-                chunks.append(chunk)
-                chunk, chunk_bytes = [], 0
-            chunk.append(f)
-            chunk_bytes += f[2]
-        if chunk:
-            chunks.append(chunk)
-        for ch in chunks:
-            ctx.check_cancel()
-            names = [f[1] for f in ch]
-            desc = names[0] if len(names) == 1 else f"{names[0]} +{len(names) - 1} more"
-            batch_label = f"{d + '/' if d else ''}{desc} ({human_bytes(sum(f[2] for f in ch))})"
-            ctx.progress(phase="retrying" if retry_round else "uploading", current=batch_label)
-            args = ["filesystem", "upload", "--json", "-f", strategy, "-d", "merge"]
-            if skip_thumbnails:
-                args.append("-t")
-            args += [str(root / d / f[1]) if d else str(root / f[1]) for f in ch]
-            args.append(remote_for(task, d))
-            rc, summary, raw = _run_cli(ctx, args, label=batch_label, total=len(ch), unit="files")
-            fail_names: dict[str, str] = {}
-            if summary is None:
-                err = raw.strip()[-300:] or f"exit code {rc}"
-                fail_names = {n: err for n in names}
-            else:
-                for fl in summary.get("failures") or []:
-                    fail_names[os.path.basename(fl.get("name", ""))] = fl.get("error", "")
-            ok_entries, thumb_retry = [], []
-            for f in ch:
-                if f[1] in fail_names:
-                    err = fail_names[f[1]]
-                    if not skip_thumbnails and "thumbnail" in err.lower():
-                        thumb_retry.append(f)
-                    else:
-                        failed_out.append(f)
-                        ctx.failures.append({"path": join_rel(f[0], f[1]), "error": err})
-                        ctx.log(f"FAIL {join_rel(f[0], f[1])}: {err}")
+    check_dirs = check_dirs or set()
+    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="list") if check_dirs else None
+    listings = {d: pool.submit(cli.list_remote_files, remote_for(task, d))
+                for d in sorted(by_dir) if d in check_dirs} if pool else {}
+    try:
+        for d in sorted(by_dir):
+            failed_out += _upload_dir(ctx, task, root, d, by_dir[d], listings.get(d), strategy,
+                                      skip_thumbnails, retry_round, strict)
+    finally:
+        if pool:
+            pool.shutdown(wait=False, cancel_futures=True)
+    return failed_out
+
+
+def _upload_dir(ctx, task, root, d, group, listing_future, strategy, skip_thumbnails, retry_round, strict):
+    failed_out = []
+    if listing_future is not None:
+        ctx.progress(phase="checking Proton", current=f"{d + '/' if d else ''} comparing {len(group):,} file(s)")
+        remote = None
+        try:
+            remote = listing_future.result()
+        except cli.NotLoggedIn:
+            raise
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if "not found" not in msg.lower():
+                ctx.log(f"WARN could not list {remote_for(task, d)}: {msg[:200]}")
+        if remote:
+            adopt, upload, reasons = [], [], {}
+            for f in group:
+                ctx.check_cancel()
+                why = match_existing(root / d / f[1] if d else root / f[1], f[2], f[3], remote.get(f[1]), strict)
+                if why is None:
+                    adopt.append(f)
                 else:
-                    ok_entries.append(f)
-            db.mark_files(task["id"], ok_entries)
-            c = ctx.counters
-            skipped = summary.get("skippedItems", 0) if summary else 0
-            ctx.progress(
-                files_done=c["files_done"] + len(ok_entries),
-                files_skipped=c["files_skipped"] + skipped,
-                bytes_done=c["bytes_done"] + sum(f[2] for f in ok_entries),
-                files_failed=len(ctx.failures),
-            )
-            if thumb_retry:
-                ctx.log(f"Retrying {len(thumb_retry)} file(s) without thumbnails")
-                failed_out += upload_chunks(ctx, task, thumb_retry, True, retry_round)
+                    upload.append(f)
+                    if why != "new":
+                        reasons[why] = reasons.get(why, 0) + 1
+            if adopt:
+                db.mark_files(task["id"], adopt)
+                c = ctx.counters
+                nbytes = sum(f[2] for f in adopt)
+                ctx.adopted += len(adopt)
+                ctx.progress(files_done=c["files_done"] + len(adopt), files_skipped=c["files_skipped"] + len(adopt),
+                             bytes_total=c["bytes_total"] - nbytes)
+            if adopt or reasons:
+                why_txt = ", ".join(f"{n} {r}" for r, n in sorted(reasons.items()))
+                ctx.log(f"{d or '.'}: {len(adopt):,} already on Proton, {len(upload):,} to upload"
+                        + (f" ({why_txt})" if why_txt else ""))
+            group = upload
+    if not group:
+        return failed_out
+    chunks, chunk, chunk_bytes = [], [], 0
+    for f in group:
+        if chunk and (len(chunk) >= config.CHUNK_MAX_FILES or chunk_bytes + f[2] > config.CHUNK_MAX_BYTES):
+            chunks.append(chunk)
+            chunk, chunk_bytes = [], 0
+        chunk.append(f)
+        chunk_bytes += f[2]
+    if chunk:
+        chunks.append(chunk)
+    for ch in chunks:
+        ctx.check_cancel()
+        names = [f[1] for f in ch]
+        desc = names[0] if len(names) == 1 else f"{names[0]} +{len(names) - 1} more"
+        batch_label = f"{d + '/' if d else ''}{desc} ({human_bytes(sum(f[2] for f in ch))})"
+        ctx.progress(phase="retrying" if retry_round else "uploading", current=batch_label)
+        args = ["filesystem", "upload", "--json", "-f", strategy, "-d", "merge"]
+        if skip_thumbnails:
+            args.append("-t")
+        args += [str(root / d / f[1]) if d else str(root / f[1]) for f in ch]
+        args.append(remote_for(task, d))
+        rc, summary, raw = _run_cli(ctx, args, label=batch_label, total=len(ch), unit="files")
+        fail_names: dict[str, str] = {}
+        if summary is None:
+            err = raw.strip()[-300:] or f"exit code {rc}"
+            fail_names = {n: err for n in names}
+        else:
+            for fl in summary.get("failures") or []:
+                fail_names[os.path.basename(fl.get("name", ""))] = fl.get("error", "")
+        ok_entries, thumb_retry = [], []
+        for f in ch:
+            if f[1] in fail_names:
+                err = fail_names[f[1]]
+                if not skip_thumbnails and "thumbnail" in err.lower():
+                    thumb_retry.append(f)
+                else:
+                    failed_out.append(f)
+                    ctx.failures.append({"path": join_rel(f[0], f[1]), "error": err})
+                    ctx.log(f"FAIL {join_rel(f[0], f[1])}: {err}")
+            else:
+                ok_entries.append(f)
+        db.mark_files(task["id"], ok_entries)
+        c = ctx.counters
+        skipped = summary.get("skippedItems", 0) if summary else 0
+        uploaded = summary.get("transferredItems", 0) if summary else 0
+        ctx.uploaded += uploaded
+        ctx.uploaded_bytes += summary.get("transferredBytes", 0) if summary else 0
+        ctx.log(f"  -> {uploaded} uploaded, {skipped} identical on Proton, {len(ch) - len(ok_entries)} failed")
+        ctx.progress(
+            files_done=c["files_done"] + len(ok_entries),
+            files_skipped=c["files_skipped"] + skipped,
+            bytes_done=c["bytes_done"] + sum(f[2] for f in ok_entries),
+            files_failed=len(ctx.failures),
+        )
+        if thumb_retry:
+            ctx.log(f"Retrying {len(thumb_retry)} file(s) without thumbnails")
+            failed_out += upload_chunks(ctx, task, thumb_retry, True, retry_round)
     return failed_out
 
 
@@ -566,19 +689,31 @@ def run_backup(ctx: RunContext, full: bool = False) -> str:
         ctx.log("Everything is up to date.")
         return "success"
 
+    fresh: set[str] = set()   # folders known to have been empty on Proton
+    all_fresh = False
     if "" in new_dirs:
         ctx.progress(phase="preparing", current=f"checking {task['remote_path']}")
-        ensure_remote_root(ctx, task)
+        all_fresh = not ensure_remote_root(ctx, task)
         db.mark_dirs(tid, [""])
         new_dirs.discard("")
     if new_dirs:
-        created = create_remote_dirs(ctx, task, new_dirs)
+        created = create_remote_dirs(ctx, task, new_dirs, fresh, all_fresh)
         missing = new_dirs - created
         if missing:
             ctx.log(f"WARN {len(missing)} folder(s) could not be created; their files will be retried next run")
 
+    # Folders that may already hold copies on Proton (uploaded by another app,
+    # an earlier install, or a lost state DB) get listed and compared first.
+    if all_fresh:
+        check_dirs: set[str] = set()
+    else:
+        candidates = {f[0] for f in res.changed} if full else res.dirs_with_new
+        check_dirs = candidates - fresh
+    if check_dirs:
+        ctx.log(f"Comparing {len(check_dirs):,} folder(s) with what is already on Proton")
     ctx.upload_started = time.time()
-    failed = upload_chunks(ctx, task, res.changed, task.get("skip_thumbnails", False))
+    failed = upload_chunks(ctx, task, res.changed, task.get("skip_thumbnails", False),
+                           check_dirs=check_dirs, strict=full)
     if failed and not ctx.cancel_event.is_set():
         ctx.log(f"Retrying {len(failed)} failed file(s) once after 30s")
         ctx.progress(force=True, phase="waiting to retry", current="")
@@ -600,8 +735,8 @@ def run_backup(ctx: RunContext, full: bool = False) -> str:
             c.execute("UPDATE tasks SET last_verify=? WHERE id=?", (time.time(), tid))
 
     up = ctx.counters
-    ctx.log(f"Done: {up['files_done']:,} uploaded/verified ({human_bytes(up['bytes_done'])}), "
-            f"{up['files_skipped']:,} already identical on Proton, {len(failed):,} failed")
+    ctx.log(f"Done: {ctx.uploaded:,} uploaded ({human_bytes(ctx.uploaded_bytes)}), "
+            f"{up['files_skipped']:,} already on Proton, {len(failed):,} failed")
     return "partial" if failed or res.errors else "success"
 
 

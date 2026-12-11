@@ -1,0 +1,60 @@
+# ProtonSync for TrueNAS
+
+Automatic, scheduled backups from TrueNAS SCALE to **Proton Drive**, with a web UI for setup and monitoring.
+
+It's built on Proton's **official Proton Drive CLI** (the same SDK as Proton's own apps). It does not use rclone: rclone's Proton Drive backend is unmaintained, and its uploads have been broken since late 2025 (`422 Could not verify the nodeKey…`).
+
+## What it does
+
+| | TrueNAS Cloud Sync (Google Drive) | ProtonSync |
+|---|---|---|
+| End-to-end encrypted destination | ✗ | ✓ Proton Drive |
+| Change detection | rclone lists the remote every run | Local state DB: an unchanged NAS costs **zero** API calls |
+| Interrupted run | starts over | resumes; every uploaded file is recorded right away |
+| Changed files | overwritten | uploaded as a **new Proton revision** (history kept) |
+| Deleted on NAS | deleted remotely in SYNC mode | **never deleted** on Proton (backup mode) |
+| Near-real-time | ✗ | optional **live sync** (inotify, debounced) |
+| Integrity re-check | ✗ | periodic **full verify** (SHA-1 vs Proton), catches files deleted remotely |
+| Dry run | basic | **Preview** lists every file that would upload |
+| Restore | separate PULL task | one-click **Restore** into a writable `/restore` mount |
+| Alerts | TrueNAS alerts | ntfy / Discord / Gotify / any webhook, plus "session expired" alerts |
+| Source data access | read-write | mounted **read-only** |
+
+## How a backup run works
+
+1. Walk the local folder (stat only) and compare size + mtime with the state DB.
+2. Create missing Proton folders in one call by uploading an empty "skeleton" tree (`--folder-conflict-strategy merge`).
+3. Upload new and changed files in batches (`create-new-revision`). Proton skips files with an identical SHA-1.
+4. Retry failures once after 30 s. A file whose thumbnail fails is retried without a thumbnail.
+
+Sign-in uses Proton's device-login page. The UI shows a link and a QR code, and you sign in on proton.me with your password and 2FA. The CLI keeps the session in a `pass`/GPG store in `/config` and refreshes it automatically. If the session ever expires, runs stop with **Sign-in needed** and you get a notification.
+
+## Install on TrueNAS SCALE (24.10+)
+
+1. **Image access.** The GHCR package is private, so TrueNAS needs credentials to pull it. Create a GitHub *classic* PAT with only `read:packages`. Then go to **Apps → Configuration → Manage Container Image Registries → Add**, with URI `https://ghcr.io/`, username `lukemarshburn`, and the PAT as the password.
+2. **Datasets.** Create `tank/apps/protonsync` for config. Optionally create `tank/restore`.
+3. **Install.** Go to **Apps → Discover Apps → ⋮ → Install via YAML**, name it `protonsync`, and paste [`truenas/docker-compose.yaml`](truenas/docker-compose.yaml). Change the `/mnt/tank…` paths and `TZ` to match your system.
+4. Open `http://<truenas-ip>:8099`, set a web UI password, and click **Sign in to Proton**.
+5. Click **+ New task**, pick a folder under `/mnt/…`, pick a Proton folder, and set a schedule. Run **Preview** first, then **Sync now**.
+
+The container runs as root, but your data is mounted `:ro`. To run as the `apps` user instead, add `user: "568:568"` and make sure that user can read the datasets and write `/config`.
+
+## Tips
+
+- **Large first upload.** Proton throttles accounts that push heavy traffic. The first seed of several TB can take days, and that's normal. Progress is saved per file, so restarts are safe.
+- **Excludes** use gitignore-style patterns. A pattern like `*.iso` matches at any depth, `cache/**` matches from the task root, and `**/node_modules/**` matches anywhere. Sensible defaults are included (`.zfs`, `@eaDir`, `.DS_Store`, `Thumbs.db`, …).
+- **Live sync** uses one inotify watch per directory. For trees with hundreds of thousands of folders, use a schedule instead.
+- **Reset state** (in the task editor) makes the next run re-check everything without uploading duplicates.
+- **CPU without AVX2.** Proton's prebuilt Linux binary needs AVX2 (some Atom/Celeron NAS CPUs lack it). If the logs say `Illegal instruction`, the CLI has to be built from source with Bun's `bun-linux-x64-baseline` target (`cli/` in [ProtonDriveApps/sdk](https://github.com/ProtonDriveApps/sdk)).
+
+## Development
+
+```bash
+pip install -r requirements.txt
+python tests/e2e.py                 # full end-to-end suite against a fake proton-drive CLI
+sh tests/container_smoke.sh IMAGE   # container checks (CI)
+```
+
+Environment variables: `CONFIG_DIR` (`/config`), `SOURCE_ROOTS` (`/mnt`, comma separated), `RESTORE_ROOT` (`/restore`), `PORT` (`8080`), `WEB_PASSWORD` (optional), `CHUNK_MAX_FILES` (100), `CHUNK_MAX_BYTES` (4 GiB), `PROTON_DRIVE_BIN`.
+
+CI rebuilds the image weekly, picking up the newest Proton Drive CLI from proton.me with its SHA-512 checked. Tags: `latest`, `sha-<commit>`, `cli-<version>`.

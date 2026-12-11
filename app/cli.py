@@ -1,0 +1,205 @@
+"""Thin wrapper around Proton's official `proton-drive` CLI."""
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+
+from . import config
+
+
+class NotLoggedIn(Exception):
+    pass
+
+
+class CliError(Exception):
+    pass
+
+
+LOGIN_MARKERS = ("need to login", "need to log in", "not logged in", "session expired", "invalid refresh token")
+
+
+def _env() -> dict:
+    env = os.environ.copy()
+    env.setdefault("HOME", str(config.CONFIG_DIR))
+    return env
+
+
+def looks_logged_out(text: str) -> bool:
+    t = text.lower()
+    return any(m in t for m in LOGIN_MARKERS)
+
+
+def run(args: list[str], timeout: float = 120) -> tuple[int, str, str]:
+    p = subprocess.run(
+        [config.PROTON_DRIVE_BIN, *args], capture_output=True, text=True, timeout=timeout,
+        env=_env(), stdin=subprocess.DEVNULL,
+    )
+    return p.returncode, p.stdout, p.stderr
+
+
+def run_json(args: list[str], timeout: float = 120):
+    rc, out, err = run([*args, "--json"], timeout)
+    if rc != 0:
+        msg = (err.strip() or out.strip() or f"exit code {rc}")
+        if looks_logged_out(msg):
+            raise NotLoggedIn(msg)
+        raise CliError(msg)
+    return parse_json_output(out)
+
+
+def parse_json_output(out: str):
+    out = out.strip()
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        pass
+    # Fall back to the last line that parses (logs may precede the result).
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith(("{", "[")):
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                continue
+    raise CliError(f"Unparseable CLI output: {out[-500:]}")
+
+
+def version() -> str:
+    try:
+        rc, out, err = run(["version"], timeout=30)
+        return (out or err).strip().splitlines()[0] if (out or err).strip() else "unknown"
+    except Exception as e:  # noqa: BLE001
+        return f"unavailable ({e})"
+
+
+def node_name(node: dict) -> str:
+    n = node.get("name")
+    if isinstance(n, dict):
+        return n.get("value") or node.get("uid", "?")
+    return n or node.get("uid", "?")
+
+
+def list_folder(path: str) -> list[dict]:
+    items = run_json(["filesystem", "list", path], timeout=120) or []
+    result = []
+    for node in items:
+        if "path" in node and "type" not in node:  # root sections
+            result.append({"name": node["path"].strip("/"), "type": "folder", "path": node["path"]})
+            continue
+        rev = node.get("activeRevision") or {}
+        result.append({
+            "name": node_name(node),
+            "type": node.get("type"),
+            "size": rev.get("claimedSize"),
+            "modified": rev.get("claimedModificationTime") or node.get("modificationTime"),
+        })
+    return result
+
+
+def check_auth() -> dict:
+    """Returns {'state': 'ok'|'logged_out'|'error', 'detail': str}."""
+    try:
+        run_json(["filesystem", "list", "/"], timeout=90)
+        return {"state": "ok", "detail": "", "checked_at": time.time()}
+    except NotLoggedIn as e:
+        return {"state": "logged_out", "detail": str(e), "checked_at": time.time()}
+    except Exception as e:  # noqa: BLE001
+        return {"state": "error", "detail": str(e)[:500], "checked_at": time.time()}
+
+
+# --------------------------------------------------------------- login flow
+@dataclass
+class LoginSession:
+    state: str = "idle"  # idle | starting | waiting | success | error
+    url: str | None = None
+    error: str | None = None
+    started_at: float = 0
+    proc: subprocess.Popen | None = field(default=None, repr=False)
+
+    def public(self) -> dict:
+        return {"state": self.state, "url": self.url, "error": self.error, "started_at": self.started_at}
+
+
+class LoginManager:
+    TIMEOUT = 15 * 60
+
+    def __init__(self, on_success=None):
+        self.session = LoginSession()
+        self.lock = threading.Lock()
+        self.on_success = on_success
+
+    def start(self) -> dict:
+        with self.lock:
+            if self.session.state in ("starting", "waiting") and self.session.proc and self.session.proc.poll() is None:
+                return self.session.public()
+            proc = subprocess.Popen(
+                [config.PROTON_DRIVE_BIN, "auth", "login", "--json"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                text=True, env=_env(), start_new_session=True,
+            )
+            self.session = LoginSession(state="starting", started_at=time.time(), proc=proc)
+            threading.Thread(target=self._watch, args=(self.session,), daemon=True).start()
+        # Wait briefly for the URL so the UI can show it right away.
+        for _ in range(100):
+            if self.session.state != "starting":
+                break
+            time.sleep(0.1)
+        return self.session.public()
+
+    def _watch(self, s: LoginSession) -> None:
+        output = []
+        deadline = time.time() + self.TIMEOUT
+        assert s.proc and s.proc.stdout
+        for line in s.proc.stdout:
+            output.append(line)
+            stripped = line.strip()
+            if stripped.startswith("{") and "signInUrl" in stripped:
+                try:
+                    s.url = json.loads(stripped)["signInUrl"]
+                    s.state = "waiting"
+                except (json.JSONDecodeError, KeyError):
+                    pass
+            if time.time() > deadline:
+                break
+        try:
+            rc = s.proc.wait(timeout=max(1, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            self._kill(s)
+            s.state, s.error = "error", "Timed out waiting for sign-in (15 minutes)."
+            return
+        if rc == 0:
+            s.state = "success"
+            if self.on_success:
+                try:
+                    self.on_success()
+                except Exception:  # noqa: BLE001
+                    pass
+        elif s.state != "error":
+            s.state = "error"
+            s.error = "".join(output).strip()[-1000:] or f"login exited with code {rc}"
+
+    @staticmethod
+    def _kill(s: LoginSession) -> None:
+        if s.proc and s.proc.poll() is None:
+            try:
+                os.killpg(s.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def cancel(self) -> dict:
+        with self.lock:
+            self._kill(self.session)
+            self.session.state = "idle"
+            self.session.url = None
+        return self.session.public()
+
+
+def logout() -> None:
+    rc, out, err = run(["auth", "logout"], timeout=60)
+    if rc != 0 and not looks_logged_out(out + err):
+        raise CliError((err or out).strip())

@@ -1,0 +1,5 @@
+fastapi==0.167.0
+uvicorn==0.56.0
+croniter==7.0.0
+watchdog==7.1.1
+qrcode==8.2

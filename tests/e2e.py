@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""End-to-end test: runs the real server against the fake proton-drive CLI.
+
+Usage: python tests/e2e.py   (needs fastapi, uvicorn, croniter, qrcode, watchdog importable)
+"""
+import http.cookiejar
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+PORT = int(os.environ.get("E2E_PORT", "18765"))
+BASE = f"http://127.0.0.1:{PORT}"
+
+work = Path(tempfile.mkdtemp(prefix="protonsync-e2e-"))
+src = work / "mnt" / "tank" / "data"
+restore = work / "restore"
+fake_root = work / "fake-pd"
+cfg = work / "config"
+for d in (src, restore, cfg):
+    d.mkdir(parents=True)
+
+fake_bin = work / "proton-drive"
+fake_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
+fake_bin.chmod(0o755)
+
+# Local data
+(src / "docs").mkdir()
+(src / "docs" / "a.txt").write_text("hello a")
+(src / "docs" / "b.txt").write_text("hello b")
+(src / "photos" / "2024" / "summer").mkdir(parents=True)
+(src / "photos" / "2024" / "summer" / "img1.jpg").write_bytes(os.urandom(200_000))
+(src / "photos" / "2024" / "summer" / "img2.jpg").write_bytes(os.urandom(300_000))
+(src / "empty-dir").mkdir()
+(src / "top.bin").write_bytes(os.urandom(50_000))
+(src / ".DS_Store").write_text("junk")
+(src / "cache").mkdir()
+(src / "cache" / "x.tmp").write_text("tmp")
+(src / "cache" / "keep.dat").write_text("keep")
+(src / "weird name ü & spaces.txt").write_text("unicode")
+
+env = os.environ.copy()
+env.update({
+    "CONFIG_DIR": str(cfg), "PROTON_DRIVE_BIN": str(fake_bin), "FAKE_PD_ROOT": str(fake_root),
+    "SOURCE_ROOTS": str(work / "mnt"), "RESTORE_ROOT": str(restore), "PORT": str(PORT),
+    "FAKE_PD_LOGIN_DELAY": "2", "CHUNK_MAX_FILES": "2",
+})
+server = subprocess.Popen(
+    [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT)],
+    cwd=REPO, env=env, stdout=open(work / "server.log", "w"), stderr=subprocess.STDOUT,
+)
+
+jar = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+
+def call(method, path, body=None, expect=200):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json"} if data else {})
+    try:
+        with opener.open(req, timeout=30) as r:
+            code, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, raw = e.code, e.read()
+    assert code == expect, f"{method} {path} -> {code}: {raw[:300]!r}"
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw.decode()
+
+
+def wait_run(run_id, timeout=60):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        runs = call("GET", "/api/runs?limit=50")
+        r = next((x for x in runs if x["id"] == run_id), None)
+        if r and r["status"] not in ("queued", "running"):
+            return r
+        time.sleep(0.4)
+    raise AssertionError(f"run {run_id} did not finish")
+
+
+def uploads_since(mark):
+    lines = (fake_root / ".calls").read_text().splitlines()[mark:]
+    return [json.loads(l) for l in lines if '"upload"' in l]
+
+
+def calls_mark():
+    p = fake_root / ".calls"
+    return len(p.read_text().splitlines()) if p.exists() else 0
+
+
+ok = False
+try:
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(BASE + "/api/health", timeout=1)
+            break
+        except Exception:
+            time.sleep(0.2)
+    print("server up")
+
+    # --- web auth
+    call("GET", "/api/state", expect=401)
+    assert call("GET", "/api/session")["setup_needed"] is True
+    call("POST", "/api/session/setup", {"password": "short"}, expect=400)
+    call("POST", "/api/session/setup", {"password": "correct horse battery"})
+    assert call("GET", "/api/session")["authenticated"] is True
+    st = call("GET", "/api/state")
+    print("cli:", st["cli_version"])
+
+    # --- proton sign in flow
+    time.sleep(1.5)
+    assert call("POST", "/api/proton/check")["state"] == "logged_out"
+    s = call("POST", "/api/proton/login")
+    assert s["state"] == "waiting" and s["url"].startswith("https://account.proton.me"), s
+    svg = call("GET", "/api/proton/login/qr.svg")
+    assert "<svg" in svg
+    for _ in range(40):
+        s = call("GET", "/api/proton/login")
+        if s["state"] == "success":
+            break
+        time.sleep(0.25)
+    assert s["state"] == "success", s
+    assert call("GET", "/api/state")["auth"]["state"] == "ok"
+    print("proton login OK")
+
+    # --- browse
+    lb = call("GET", "/api/local/browse?path=" + urllib.request.quote(str(work / "mnt")))
+    assert any(e["name"] == "tank" for e in lb["entries"])
+    call("GET", "/api/local/browse?path=/etc", expect=400)
+    rb = call("GET", "/api/remote/browse?path=/")
+    assert {e["name"] for e in rb["entries"]} >= {"my-files"}
+
+    # --- task validation
+    call("POST", "/api/tasks", {"name": "bad", "local_path": "/etc", "remote_path": "/my-files/x"}, expect=400)
+    call("POST", "/api/tasks", {"name": "bad", "local_path": str(src), "remote_path": "/my-files/x",
+                                "schedule": "not cron"}, expect=400)
+    task = call("POST", "/api/tasks", {
+        "name": "Data", "local_path": str(src), "remote_path": "NAS Backup/data",
+        "schedule": "manual", "excludes": ["**/.DS_Store", "*.tmp"],
+    })
+    assert task["remote_path"] == "/my-files/NAS Backup/data", task
+    tid = task["id"]
+
+    # --- preview
+    r = wait_run(call("POST", f"/api/tasks/{tid}/run", {"kind": "preview"})["run_id"])
+    assert r["status"] == "success" and r["files_total"] == 7, r
+    log = call("GET", f"/api/runs/{r['id']}/log")
+    assert "img1.jpg" in log and ".DS_Store" not in log and "x.tmp" not in log
+    assert not (fake_root / "my-files" / "NAS Backup").exists()
+    print("preview OK")
+
+    # --- first backup
+    r = wait_run(call("POST", f"/api/tasks/{tid}/run", {"kind": "backup"})["run_id"])
+    print("first backup:", r["status"], r["message"])
+    assert r["status"] == "success", call("GET", f"/api/runs/{r['id']}/log")
+    dest = fake_root / "my-files" / "NAS Backup" / "data"
+    assert (dest / "photos" / "2024" / "summer" / "img2.jpg").read_bytes() == \
+        (src / "photos" / "2024" / "summer" / "img2.jpg").read_bytes()
+    assert (dest / "empty-dir").is_dir()
+    assert (dest / "weird name ü & spaces.txt").read_text() == "unicode"
+    assert not (dest / ".DS_Store").exists() and not (dest / "cache" / "x.tmp").exists()
+    assert (dest / "cache" / "keep.dat").exists()
+    assert r["files_done"] == 7 and r["files_failed"] == 0
+
+    # --- second backup: nothing to do, zero upload calls
+    m = calls_mark()
+    r = wait_run(call("POST", f"/api/tasks/{tid}/run", {"kind": "backup"})["run_id"])
+    assert r["status"] == "success" and r["files_total"] == 0, r
+    assert uploads_since(m) == [], uploads_since(m)
+    print("no-op backup OK (0 uploads)")
+
+    # --- modify + add + delete
+    time.sleep(0.01)
+    (src / "docs" / "a.txt").write_text("hello a v2")
+    (src / "docs" / "new folder" / "deep").mkdir(parents=True)
+    (src / "docs" / "new folder" / "deep" / "n.txt").write_text("new")
+    (src / "docs" / "b.txt").unlink()
+    m = calls_mark()
+    r = wait_run(call("POST", f"/api/tasks/{tid}/run", {"kind": "backup"})["run_id"])
+    assert r["status"] == "success" and r["files_total"] == 2, r
+    assert (dest / "docs" / "a.txt").read_text() == "hello a v2"
+    assert (dest / "docs" / "new folder" / "deep" / "n.txt").read_text() == "new"
+    assert (dest / "docs" / "b.txt").exists(), "backup mode must never delete remotely"
+    ups = uploads_since(m)
+    assert len(ups) == 3, ups  # 1 skeleton + 2 file chunks (a.txt in docs, n.txt in deep)
+    assert any("create-new-revision" in u for u in ups)
+    assert len(list((fake_root / ".state" / "revisions").iterdir())) == 1
+    print("incremental OK:", len(ups), "upload calls")
+
+    # --- failure + retry path (retry waits 30s, so cancel during the wait)
+    (src / "docs" / "will-FAIL.txt").write_text("x")
+    env_fail = True
+    os.environ["FAKE_PD_FAIL"] = "FAIL"
+    # inject failure through a marker file the fake reads via env -> use wrapper rewrite
+    fake_bin.write_text(f"#!/bin/sh\nFAKE_PD_FAIL=FAIL exec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
+    run_id = call("POST", f"/api/tasks/{tid}/run", {"kind": "backup"})["run_id"]
+    for _ in range(100):
+        cur = call("GET", "/api/state")["current"]
+        if cur and cur["phase"] == "waiting to retry":
+            break
+        time.sleep(0.2)
+    assert cur and cur["phase"] == "waiting to retry", cur
+    call("POST", f"/api/runs/{run_id}/cancel")
+    r = wait_run(run_id)
+    assert r["status"] == "cancelled", r
+    log = call("GET", f"/api/runs/{run_id}/log")
+    assert "FAIL docs/will-FAIL.txt: Simulated failure" in log
+    fake_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
+    r = wait_run(call("POST", f"/api/tasks/{tid}/run", {"kind": "backup"})["run_id"])
+    assert r["status"] == "success" and r["files_total"] == 1, r
+    print("failure/cancel/resume OK")
+
+    # --- verify: re-sends everything, remote skips identical; remote-deleted file comes back
+    (dest / "top.bin").unlink()
+    r = wait_run(call("POST", f"/api/tasks/{tid}/run", {"kind": "verify"})["run_id"])
+    assert r["status"] == "success", r
+    assert (dest / "top.bin").exists()
+    assert r["files_skipped"] >= 7, r
+    assert call("GET", "/api/state")["tasks"][0]["last_verify"]
+    print("verify OK (skipped identical:", r["files_skipped"], ")")
+
+    # --- restore
+    rid = call("POST", "/api/restore", {"remote_path": "/my-files/NAS Backup/data/docs",
+                                        "local_target": str(restore / "r1")})["run_id"]
+    r = wait_run(rid)
+    assert r["status"] == "success", r
+    assert (restore / "r1" / "docs" / "a.txt").read_text() == "hello a v2"
+    call("POST", "/api/restore", {"remote_path": "/my-files/x", "local_target": str(src)}, expect=400)
+    print("restore OK")
+
+    # --- schedule + edit + notifications settings
+    t2 = call("PUT", f"/api/tasks/{tid}", {**{k: task[k] for k in task if k in (
+        "name", "local_path", "remote_path", "excludes", "file_strategy", "skip_thumbnails",
+        "watch", "watch_delay", "verify_days", "enabled")}, "schedule": "0 4 1 1 *"})
+    st = call("GET", "/api/state")
+    assert st["tasks"][0]["next_run"] > time.time() + 3600 and st["tasks"][0]["synced_files"] >= 9, st["tasks"][0]
+    call("PUT", "/api/settings", {"notify_url": "", "notify_on": {"failure": True, "auth": True, "success": False}})
+    call("POST", "/api/settings/test-notify", {"notify_url": ""}, expect=400)
+
+    # --- watch mode
+    t3 = call("PUT", f"/api/tasks/{tid}", {**{k: t2[k] for k in t2 if k in (
+        "name", "local_path", "remote_path", "excludes", "file_strategy", "skip_thumbnails",
+        "verify_days", "enabled", "schedule")}, "watch": True, "watch_delay": 10})
+    time.sleep(1)
+    (src / "docs" / "watched.txt").write_text("live")
+    for _ in range(60):
+        if (dest / "docs" / "watched.txt").exists():
+            break
+        time.sleep(0.5)
+    assert (dest / "docs" / "watched.txt").exists(), "watch mode did not sync"
+    runs = call("GET", "/api/runs?limit=5")
+    assert any(r["trigger"] == "watch" for r in runs)
+    print("watch mode OK")
+
+    # --- proton logout -> runs fail with auth_required
+    call("POST", "/api/proton/logout")
+    (src / "docs" / "after-logout.txt").write_text("x")
+    r = wait_run(call("POST", f"/api/tasks/{tid}/run", {"kind": "backup"})["run_id"])
+    assert r["status"] == "auth_required", r
+    assert call("GET", "/api/state")["auth"]["state"] == "logged_out"
+    print("auth expiry handling OK")
+
+    # --- web logout
+    call("POST", "/api/session/logout")
+    jar.clear()
+    call("GET", "/api/state", expect=401)
+    call("POST", "/api/session/login", {"password": "wrong"}, expect=401)
+    call("POST", "/api/session/login", {"password": "correct horse battery"})
+    call("DELETE", f"/api/tasks/{tid}")
+    assert call("GET", "/api/state")["tasks"] == []
+    ok = True
+    print("\nALL E2E CHECKS PASSED")
+finally:
+    server.terminate()
+    server.wait(10)
+    if not ok:
+        print("---- server log ----")
+        print((work / "server.log").read_text()[-4000:])
+        print("work dir kept at", work)
+    else:
+        shutil.rmtree(work, ignore_errors=True)
+sys.exit(0 if ok else 1)

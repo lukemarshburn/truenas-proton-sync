@@ -1,0 +1,29 @@
+# ProtonSync for TrueNAS: paste into Apps -> Discover Apps -> ⋮ -> Install via YAML
+# Edit the three host paths (and TZ) before installing.
+services:
+  protonsync:
+    image: ghcr.io/lukemarshburn/truenas-proton-sync:latest
+    container_name: protonsync
+    restart: unless-stopped
+    pull_policy: always
+    ports:
+      - "8099:8080"            # web UI -> http://<truenas-ip>:8099
+    environment:
+      TZ: America/New_York     # schedules run in this timezone
+      SOURCE_ROOTS: /mnt       # folders you can pick as backup sources
+      RESTORE_ROOT: /restore
+      # WEB_PASSWORD: change-me  # optional: fix the web UI password here instead of the first-run screen
+    volumes:
+      # App state: database, logs, encrypted Proton session. Put this on a dataset that gets snapshotted.
+      - /mnt/tank/apps/protonsync:/config
+      # What to back up. Mounted READ-ONLY, so the app cannot modify your data.
+      # The paths are identical inside the container, so /mnt/tank/photos stays /mnt/tank/photos in the UI.
+      - /mnt/tank:/mnt/tank:ro
+      # Restores are written here (the only writable data path).
+      - /mnt/tank/restore:/restore
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

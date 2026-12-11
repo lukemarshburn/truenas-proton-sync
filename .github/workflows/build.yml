@@ -1,0 +1,82 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+  schedule:
+    # Weekly rebuild picks up new Proton Drive CLI releases and base image fixes.
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/truenas-proton-sync
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve latest Proton Drive CLI release
+        id: pd
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import re, urllib.request
+          html = urllib.request.urlopen("https://proton.me/download/drive/cli/index.html", timeout=30).read().decode()
+          m = re.search(r'https://proton\.me/download/drive/cli/([0-9][0-9.]*)/linux-x64/proton-drive</a></td>\s*<td><code>([0-9a-f]{128})</code>', html)
+          if not m:
+              raise SystemExit("could not find linux-x64 release on Proton's download page")
+          print(f"version={m.group(1)}")
+          print(f"sha512={m.group(2)}")
+          EOF
+          cat "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: protonsync:test
+          build-args: |
+            PD_VERSION=${{ steps.pd.outputs.version }}
+            PD_SHA512=${{ steps.pd.outputs.sha512 }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: sh tests/container_smoke.sh protonsync:test
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags
+        id: tags
+        run: |
+          short=$(echo "$GITHUB_SHA" | cut -c1-7)
+          tags="$IMAGE:latest,$IMAGE:sha-$short,$IMAGE:cli-${{ steps.pd.outputs.version }}"
+          case "$GITHUB_REF" in refs/tags/v*) tags="$tags,$IMAGE:${GITHUB_REF#refs/tags/}";; esac
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+      - name: Push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            PD_VERSION=${{ steps.pd.outputs.version }}
+            PD_SHA512=${{ steps.pd.outputs.sha512 }}
+          cache-from: type=gha

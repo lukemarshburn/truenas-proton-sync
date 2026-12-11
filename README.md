@@ -31,11 +31,10 @@ Sign-in uses Proton's device-login page. The UI shows a link and a QR code, and 
 
 ## Install on TrueNAS SCALE (24.10+)
 
-1. **Image access.** The GHCR package is private, so TrueNAS needs credentials to pull it. Create a GitHub *classic* PAT with only `read:packages`. Then go to **Apps → Configuration → Manage Container Image Registries → Add**, with URI `https://ghcr.io/`, username `lukemarshburn`, and the PAT as the password.
-2. **Datasets.** Create `tank/apps/protonsync` for config. Optionally create `tank/restore`.
-3. **Install.** Go to **Apps → Discover Apps → ⋮ → Install via YAML**, name it `protonsync`, and paste [`truenas/docker-compose.yaml`](truenas/docker-compose.yaml). Change the `/mnt/tank…` paths and `TZ` to match your system.
-4. Open `http://<truenas-ip>:8099`, set a web UI password, and click **Sign in to Proton**.
-5. Click **+ New task**, pick a folder under `/mnt/…`, pick a Proton folder, and set a schedule. Run **Preview** first, then **Sync now**.
+1. **Datasets.** Create `storage/apps/protonsync` for config. Optionally create `storage/restore`.
+2. **Install.** Go to **Apps → Discover Apps → ⋮ → Install via YAML**, name it `protonsync`, and paste [`truenas/docker-compose.yaml`](truenas/docker-compose.yaml). Adjust the `/mnt/storage…` paths and `TZ` to match your system.
+3. Open `http://<truenas-ip>:8099`, set a web UI password, and click **Sign in to Proton**.
+4. Click **+ New task**, pick a folder under `/mnt/…`, pick a Proton folder, and set a schedule. Run **Preview** first, then **Sync now**.
 
 The container runs as root, but your data is mounted `:ro`. To run as the `apps` user instead, add `user: "568:568"` and make sure that user can read the datasets and write `/config`.
 
@@ -57,4 +56,4 @@ sh tests/container_smoke.sh IMAGE   # container checks (CI)
 
 Environment variables: `CONFIG_DIR` (`/config`), `SOURCE_ROOTS` (`/mnt`, comma separated), `RESTORE_ROOT` (`/restore`), `PORT` (`8080`), `WEB_PASSWORD` (optional), `CHUNK_MAX_FILES` (100), `CHUNK_MAX_BYTES` (4 GiB), `PROTON_DRIVE_BIN`.
 
-CI rebuilds the image weekly, picking up the newest Proton Drive CLI from proton.me with its SHA-512 checked. Tags: `latest`, `sha-<commit>`, `cli-<version>`.
+The image is public on GHCR, so no registry login is needed. CI rebuilds it weekly, picking up the newest Proton Drive CLI from proton.me with its SHA-512 checked. Tags: `latest`, `sha-<commit>`, `cli-<version>`.

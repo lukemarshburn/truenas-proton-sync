@@ -15,12 +15,12 @@ services:
       # WEB_PASSWORD: change-me  # optional: fix the web UI password here instead of the first-run screen
     volumes:
       # App state: database, logs, encrypted Proton session. Put this on a dataset that gets snapshotted.
-      - /mnt/tank/apps/protonsync:/config
+      - /mnt/storage/apps/protonsync:/config
       # What to back up. Mounted READ-ONLY, so the app cannot modify your data.
-      # The paths are identical inside the container, so /mnt/tank/photos stays /mnt/tank/photos in the UI.
-      - /mnt/tank:/mnt/tank:ro
+      # The paths are identical inside the container, so /mnt/storage/photos stays /mnt/storage/photos in the UI.
+      - /mnt/storage:/mnt/storage:ro
       # Restores are written here (the only writable data path).
-      - /mnt/tank/restore:/restore
+      - /mnt/storage/restore:/restore
     stop_grace_period: 30s
     logging:
       driver: json-file

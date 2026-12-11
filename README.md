@@ -1,6 +1,12 @@
-# ProtonSync for TrueNAS
+<p align="center">
+  <img src="app/static/icon.svg" alt="ProtonSync" width="96" height="96">
+</p>
 
-Automatic, scheduled backups from TrueNAS SCALE to **Proton Drive**, with a web UI for setup and monitoring.
+<h1 align="center">ProtonSync for TrueNAS</h1>
+
+<p align="center">Automatic, scheduled backups from TrueNAS SCALE to <b>Proton Drive</b>, with a web UI for setup and monitoring.</p>
+
+![ProtonSync dashboard during a first backup of 113,852 files (731.6 GB)](docs/dashboard.png)
 
 It's built on Proton's **official Proton Drive CLI** (the same SDK as Proton's own apps). It does not use rclone: rclone's Proton Drive backend is unmaintained, and its uploads have been broken since late 2025 (`422 Could not verify the nodeKey…`).
 

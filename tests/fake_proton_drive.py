@@ -38,6 +38,7 @@ def logged_in():
 
 def need_login():
     print("You need to login first", file=sys.stderr)
+    sys.stderr.flush()
     sys.exit(1)
 
 
@@ -160,15 +161,49 @@ def download(args):
     s.dump()
 
 
+def repl():
+    """Mimics the real CLI's interactive shell: prompt, one command per line."""
+    import shlex
+    while True:
+        sys.stdout.write("proton-drive> ")
+        sys.stdout.flush()
+        line = sys.stdin.readline()
+        if not line:
+            return
+        line = line.strip()
+        if line in ("exit", "quit"):
+            return
+        if not line:
+            continue
+        try:
+            argv = shlex.split(line)
+        except ValueError:
+            print("Unclosed quote in command line", file=sys.stderr)
+            continue
+        try:
+            command(argv)
+        except SystemExit:
+            pass
+        sys.stdout.flush()
+        sys.stderr.flush()
+
+
 def main():
     ROOT.mkdir(parents=True, exist_ok=True)
     STATE.mkdir(exist_ok=True)
     for sec in SECTIONS:
         (ROOT / sec).mkdir(exist_ok=True)
-    argv = sys.argv[1:]
+    if not sys.argv[1:]:
+        with open(STATE / "sessions", "a") as f:
+            f.write("start\n")
+        return repl()
+    command(sys.argv[1:])
+
+
+def command(argv):
     with open(CALLS, "a") as f:
         f.write(json.dumps(argv) + "\n")
-    if not argv or argv[0] == "version":
+    if argv[0] == "version":
         print("Proton Drive CLI fake@0.0.0\nProton Drive SDK fake@0.0.0")
         return
     cmd = argv[:2]

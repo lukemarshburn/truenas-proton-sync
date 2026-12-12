@@ -286,6 +286,8 @@ try:
                         f"{HERE / 'fake_proton_drive.py'} \"$@\"\n")
     t_adopt = call("POST", "/api/tasks", {"name": "Adopt", "local_path": str(adopt_src),
                                           "remote_path": "/my-files/Existing", "schedule": "manual"})
+    sessions_file = fake_root / ".state" / "sessions"
+    sess_before = len(sessions_file.read_text().splitlines()) if sessions_file.exists() else 0
     m = calls_mark()
     r = wait_run(call("POST", f"/api/tasks/{t_adopt['id']}/run", {"kind": "backup"})["run_id"])
     log = call("GET", f"/api/runs/{r['id']}/log")
@@ -299,13 +301,17 @@ try:
     assert "1 content differs" in log and "1 no fingerprint on Proton and date differs" in log, log
     assert (adopt_dst / "differ.txt").read_text() == "AAAA" and (adopt_dst / "newsub" / "x.txt").exists()
     first_msg = r["message"]
+    n_cmds = calls_mark() - m
+    n_sess = len(sessions_file.read_text().splitlines()) - sess_before
+    assert 1 <= n_sess <= 3, n_sess  # commands go through a few long-lived CLI shells
+    assert n_cmds > n_sess, (n_cmds, n_sess)
     # second run: nothing listed, nothing uploaded
     m = calls_mark()
     r = wait_run(call("POST", f"/api/tasks/{t_adopt['id']}/run", {"kind": "backup"})["run_id"])
     assert r["files_total"] == 0 and calls_mark() == m, (r, calls_mark() - m)
     fake_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
     call("DELETE", f"/api/tasks/{t_adopt['id']}")
-    print(f"existing files OK: '{first_msg}', uploaded only {sorted(sent)}")
+    print(f"existing files OK: '{first_msg}', uploaded only {sorted(sent)}; {n_cmds} commands over {n_sess} CLI session(s)")
 
     # --- restore
     rid = call("POST", "/api/restore", {"remote_path": "/my-files/NAS Backup/data/docs",

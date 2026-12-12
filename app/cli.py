@@ -115,7 +115,10 @@ def _parse_time(v) -> float | None:
 
 def list_remote_files(path: str, timeout: float = 600) -> dict[str, dict]:
     """name -> {size, mtime, sha1} for the files directly inside a remote folder."""
-    items = run_json(["filesystem", "list", path], timeout=timeout) or []
+    return _files_from_listing(run_json(["filesystem", "list", path], timeout=timeout) or [])
+
+
+def _files_from_listing(items: list) -> dict[str, dict]:
     out = {}
     for node in items:
         if node.get("type") != "file":
@@ -243,3 +246,162 @@ def logout() -> None:
     rc, out, err = run(["auth", "logout"], timeout=60)
     if rc != 0 and not looks_logged_out(out + err):
         raise CliError((err or out).strip())
+
+
+# --------------------------------------------------------------- persistent sessions
+PROMPT = b"proton-drive> "
+
+
+def quote_arg(a: str) -> str:
+    """Quote for the CLI's interactive-shell parser (splitQuotedLine)."""
+    return '"' + a.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+class SessionDead(CliError):
+    pass
+
+
+class CliSession:
+    """One long-lived `proton-drive` interactive shell.
+
+    Starting the CLI means decrypting the session, fetching account keys and
+    opening caches. A one-shot call repeats that for every command, and its
+    path resolution starts cold every time. The interactive shell does it once
+    and keeps caches warm, so commands sent to it are much cheaper.
+    Commands must be sent one at a time: wait for the prompt before the next.
+    """
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+        self.lock = threading.Lock()
+        self.commands = 0
+
+    def start(self, timeout: float = 180) -> None:
+        self.proc = subprocess.Popen(
+            [config.PROTON_DRIVE_BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, env=_env(), start_new_session=True,
+        )
+        out = self._read_until_prompt(timeout)
+        if looks_logged_out(out):
+            self.close()
+            raise NotLoggedIn(out.strip())
+
+    @property
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def _read_until_prompt(self, timeout: float | None) -> str:
+        import select
+
+        assert self.proc and self.proc.stdout
+        fd = self.proc.stdout.fileno()
+        buf = b""
+        deadline = time.time() + timeout if timeout else None
+        while not buf.endswith(PROMPT):
+            wait = None if deadline is None else max(0.0, deadline - time.time())
+            if deadline is not None and wait == 0:
+                self.close()
+                raise CliError("Proton CLI did not respond in time")
+            r, _, _ = select.select([fd], [], [], min(wait, 5) if wait is not None else 5)
+            if not r:
+                if self.proc.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            buf += chunk
+        text = buf.decode("utf-8", "replace")
+        if not buf.endswith(PROMPT):
+            self.close()
+            raise SessionDead(text.strip()[-500:] or "Proton CLI exited")
+        return text[: -len(PROMPT)]
+
+    def run(self, args: list[str], timeout: float | None = None) -> str:
+        if any("\n" in a or "\r" in a for a in args):
+            raise CliError("argument contains a newline")
+        with self.lock:
+            if not self.alive:
+                self.start()
+            assert self.proc and self.proc.stdin
+            line = " ".join(quote_arg(a) for a in args) + "\n"
+            try:
+                self.proc.stdin.write(line.encode())
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError) as e:
+                self.close()
+                raise SessionDead(str(e)) from e
+            self.commands += 1
+            return self._read_until_prompt(timeout)
+
+    def run_json(self, args: list[str], timeout: float | None = 600):
+        out = self.run([*args, "--json"], timeout)
+        stripped = out.strip()
+        if looks_logged_out(stripped) and not stripped.startswith(("[", "{")):
+            raise NotLoggedIn(stripped)
+        try:
+            return parse_json_output(stripped)
+        except CliError:
+            raise CliError(stripped[-500:] or "no output") from None
+
+    def close(self) -> None:
+        p, self.proc = self.proc, None
+        if p and p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+                p.wait(5)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+class SessionPool:
+    """A few interactive shells for read-only lookups, plus one for transfers."""
+
+    def __init__(self, size: int = 3):
+        import queue as _q
+
+        self.idle: "_q.Queue[CliSession]" = _q.Queue()
+        self.all: list[CliSession] = []
+        for _ in range(size):
+            s = CliSession()
+            self.all.append(s)
+            self.idle.put(s)
+        self.transfer = CliSession()
+        self.all.append(self.transfer)
+        self.closed = False
+
+    def call_json(self, args: list[str], timeout: float = 600):
+        if self.closed:
+            raise CliError("session pool closed")
+        s = self.idle.get()
+        try:
+            try:
+                return s.run_json(args, timeout)
+            except SessionDead:
+                return s.run_json(args, timeout)  # one restart
+        finally:
+            self.idle.put(s)
+
+    def close(self) -> None:
+        self.closed = True
+        for s in self.all:
+            s.close()
+
+
+def list_remote_files_via(pool: "SessionPool | None", path: str) -> dict[str, dict]:
+    items = pool.call_json(["filesystem", "list", path]) if pool else run_json(["filesystem", "list", path], 600)
+    return _files_from_listing(items or [])
+
+
+def list_folder_names_via(pool: "SessionPool | None", path: str) -> set[str] | None:
+    try:
+        items = (pool.call_json(["filesystem", "list", path, "-t", "folder"]) if pool
+                 else run_json(["filesystem", "list", path, "-t", "folder"], 600)) or []
+    except CliError as e:
+        if "not found" in str(e).lower() or "does not exist" in str(e).lower():
+            return None
+        raise
+    return {node_name(n) for n in items}

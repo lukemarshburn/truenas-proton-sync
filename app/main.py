@@ -116,11 +116,12 @@ def _run_view(r: dict | None) -> dict | None:
         return None
     r = dict(r)
     cur = sched.current
-    if cur and cur.run_id == r["id"] and cur.upload_started and r["bytes_done"]:
-        el = time.time() - cur.upload_started
-        r["rate"] = r["bytes_done"] / el if el > 0 else 0
-        remaining = max(0, r["bytes_total"] - r["bytes_done"])
-        r["eta"] = remaining / r["rate"] if r["rate"] else None
+    if cur and cur.run_id == r["id"]:
+        rate = cur.rate()
+        if rate and rate > 0 and r["phase"] in ("uploading", "retrying", "checking Proton"):
+            r["rate"] = rate
+            remaining = max(0, r["bytes_total"] - r["bytes_done"])
+            r["eta"] = remaining / rate
     return r
 
 

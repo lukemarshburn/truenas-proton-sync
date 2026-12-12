@@ -140,6 +140,11 @@ class RunContext:
         self.upload_started: float | None = None
         self.failures: list[dict] = []
         self.live: str | None = None
+        self.pool: cli.SessionPool | None = (
+            cli.SessionPool(LOOKUP_SESSIONS) if os.environ.get("USE_CLI_SESSIONS", "1") == "1" else None)
+        self.rate_samples: list[tuple[float, int]] = []
+        self.dirs_checked = 0
+        self.dirs_to_check = 0
         self.adopted = 0          # matched to existing Proton files by our own pre-check
         self.uploaded = 0         # actually transferred by the CLI
         self.uploaded_bytes = 0
@@ -152,6 +157,8 @@ class RunContext:
             self._log.write(f"[{ts}] {line}\n")
 
     def close(self) -> None:
+        if self.pool:
+            self.pool.close()
         try:
             self._log.close()
         except Exception:  # noqa: BLE001
@@ -163,9 +170,22 @@ class RunContext:
             if k in self.counters:
                 self.counters[k] = fields.pop(k)
         now = time.time()
+        b = self.counters["bytes_done"]
+        if not self.rate_samples or self.rate_samples[-1][1] != b or now - self.rate_samples[-1][0] > 5:
+            self.rate_samples.append((now, b))
+            cutoff = now - 300
+            while len(self.rate_samples) > 2 and self.rate_samples[0][0] < cutoff:
+                self.rate_samples.pop(0)
         if force or fields or now - self._last_flush > 1:
             db.update_run(self.run_id, **self.counters, **fields)
             self._last_flush = now
+
+    def rate(self) -> float | None:
+        """Upload speed over the last few minutes (bytes/s), or None if unknown."""
+        if len(self.rate_samples) < 2:
+            return None
+        (t0, b0), (t1, b1) = self.rate_samples[0], self.rate_samples[-1]
+        return (b1 - b0) / (t1 - t0) if t1 > t0 else None
 
     def check_cancel(self) -> None:
         if self.cancel_event.is_set():
@@ -173,6 +193,8 @@ class RunContext:
 
     def cancel(self) -> None:
         self.cancel_event.set()
+        if self.pool:
+            self.pool.close()
         p = self.proc
         if p and p.poll() is None:
             try:
@@ -337,6 +359,8 @@ def _run_cli(ctx: RunContext, args: list[str], label: str = "", total: int | Non
         ctx.log(f"$ {args[1]} {len(srcs)} item(s) -> {dest}: {_short(names)}")
     else:
         ctx.log("$ proton-drive " + " ".join(_short(a) for a in args))
+    if ctx.pool is not None:
+        return _run_cli_session(ctx, args, label, total, unit)
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
         text=True, env=cli._env(), start_new_session=True, errors="replace",
@@ -374,6 +398,50 @@ def _run_cli(ctx: RunContext, args: list[str], label: str = "", total: int | Non
     return rc, summary, raw
 
 
+def _run_cli_session(ctx: RunContext, args: list[str], label: str, total: int | None,
+                     unit: str) -> tuple[int, dict | None, str]:
+    """Same contract as _run_cli, but through the run's persistent CLI shell."""
+    mon = CliActivity(ctx, label or args[1], total, unit)
+    mon.start()
+    try:
+        try:
+            out = ctx.pool.transfer.run(args)
+        except cli.SessionDead:
+            if ctx.cancel_event.is_set():
+                raise Cancelled() from None
+            ctx.log("  Proton CLI session ended unexpectedly; restarting it")
+            out = ctx.pool.transfer.run(args)
+    except cli.CliError as e:
+        if ctx.cancel_event.is_set():
+            raise Cancelled() from None
+        out = str(e)
+    finally:
+        mon.stop()
+    if ctx.cancel_event.is_set():
+        raise Cancelled()
+    if unit == "folders" and mon.folders:
+        ctx.log(f"  {mon.folders:,} folder operation(s)")
+    lines = out.splitlines()
+    summary = None
+    for line in lines:
+        st = line.strip()
+        if not st.startswith("{"):
+            if st:
+                ctx.log("  " + st)
+            continue
+        if "transferredItems" in st:
+            try:
+                summary = json.loads(st)
+            except json.JSONDecodeError:
+                pass
+    if summary is None and cli.looks_logged_out(out):
+        raise cli.NotLoggedIn(out.strip()[-300:])
+    rc = 0 if summary is not None and not summary.get("failedItems") else 1
+    if summary is None and not out.strip():
+        rc = 0  # e.g. commands with no output
+    return rc, summary, out
+
+
 def _short(a: str) -> str:
     return a if len(a) < 120 else a[:60] + "…" + a[-50:]
 
@@ -408,7 +476,7 @@ def ensure_remote_root(ctx: RunContext, task: dict) -> bool:
     parent, name = remote.rsplit("/", 1)
     existed = True
     try:
-        names = cli.list_folder_names(parent or section)
+        names = cli.list_folder_names_via(ctx.pool, parent or section)
         existed = names is not None and name in names
     except cli.NotLoggedIn:
         raise
@@ -423,6 +491,7 @@ def ensure_remote_root(ctx: RunContext, task: dict) -> bool:
 
 
 FOLDER_BATCH = int(os.environ.get("FOLDER_BATCH", "150"))
+LOOKUP_SESSIONS = int(os.environ.get("LOOKUP_SESSIONS", "2"))
 
 
 def plan_folder_batches(new_dirs: set[str], limit: int = FOLDER_BATCH) -> list[tuple[str, list[str], set[str]]]:
@@ -498,7 +567,7 @@ def create_remote_dirs(ctx: RunContext, task: dict, new_dirs: set[str], fresh: s
         else:
             if parent not in listed:
                 try:
-                    listed[parent] = cli.list_folder_names(remote_for(task, parent))
+                    listed[parent] = cli.list_folder_names_via(ctx.pool, remote_for(task, parent))
                 except cli.NotLoggedIn:
                     raise
                 except Exception as e:  # noqa: BLE001
@@ -556,9 +625,10 @@ def upload_chunks(ctx: RunContext, task: dict, files: list[tuple[str, str, int, 
         by_dir.setdefault(f[0], []).append(f)
     failed_out = []
     check_dirs = check_dirs or set()
-    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="list") if check_dirs else None
-    listings = {d: pool.submit(cli.list_remote_files, remote_for(task, d))
+    pool = ThreadPoolExecutor(max_workers=max(1, LOOKUP_SESSIONS), thread_name_prefix="list") if check_dirs else None
+    listings = {d: pool.submit(cli.list_remote_files_via, ctx.pool, remote_for(task, d))
                 for d in sorted(by_dir) if d in check_dirs} if pool else {}
+    ctx.dirs_to_check = max(ctx.dirs_to_check, len(listings))
     try:
         for d in sorted(by_dir):
             failed_out += _upload_dir(ctx, task, root, d, by_dir[d], listings.get(d), strategy,
@@ -572,7 +642,9 @@ def upload_chunks(ctx: RunContext, task: dict, files: list[tuple[str, str, int, 
 def _upload_dir(ctx, task, root, d, group, listing_future, strategy, skip_thumbnails, retry_round, strict):
     failed_out = []
     if listing_future is not None:
-        ctx.progress(phase="checking Proton", current=f"{d + '/' if d else ''} comparing {len(group):,} file(s)")
+        ctx.dirs_checked += 1
+        ctx.progress(phase="checking Proton",
+                     current=f"folder {ctx.dirs_checked:,}/{ctx.dirs_to_check:,}: {d or '.'} ({len(group):,} files)")
         remote = None
         try:
             remote = listing_future.result()
@@ -586,7 +658,12 @@ def _upload_dir(ctx, task, root, d, group, listing_future, strategy, skip_thumbn
             adopt, upload, reasons = [], [], {}
             for f in group:
                 ctx.check_cancel()
-                why = match_existing(root / d / f[1] if d else root / f[1], f[2], f[3], remote.get(f[1]), strict)
+                rf = remote.get(f[1])
+                if rf and rf["sha1"] and rf["size"] == f[2] and f[2] > 64 * 1024 * 1024 and (
+                        strict or rf["mtime"] is None or abs(rf["mtime"] - f[3] / 1e9) >= 2):
+                    ctx.progress(current=f"folder {ctx.dirs_checked:,}/{ctx.dirs_to_check:,}: hashing "
+                                         f"{f[1]} ({human_bytes(f[2])}) to compare with Proton")
+                why = match_existing(root / d / f[1] if d else root / f[1], f[2], f[3], rf, strict)
                 if why is None:
                     adopt.append(f)
                 else:

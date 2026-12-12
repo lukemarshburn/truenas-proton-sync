@@ -123,9 +123,16 @@ def upload(args):
             if fstrat == "create-new-revision":
                 (STATE / "revisions").mkdir(parents=True, exist_ok=True)
                 shutil.copy2(target, STATE / "revisions" / f"{local.name}.{time.time_ns()}")
+        size = local.stat().st_size
+        rev = f"vol~{time.time_ns()}"
+        sdk_log("INFO", f"revision {rev}: Starting upload")
+        for i in range(max(1, -(-size // (4 * 1024 * 1024)))):
+            sdk_log("INFO", f"revision {rev}: block {i + 1}: Upload started")
+            sdk_log("INFO", f"revision {rev}: block {i + 1}: Uploaded")
         shutil.copy2(local, target)
+        sdk_log("INFO", f"revision {rev}: Upload succeeded")
         s.t += 1
-        s.b += local.stat().st_size
+        s.b += size
 
     for l in locals_:
         up(Path(l), dest)

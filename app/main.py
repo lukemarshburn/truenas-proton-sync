@@ -117,6 +117,7 @@ def _run_view(r: dict | None) -> dict | None:
     r = dict(r)
     cur = sched.current
     if cur and cur.run_id == r["id"]:
+        r["bytes_done"] = min(r["bytes_total"] or 0, r["bytes_done"] + cur.inflight_bytes) or r["bytes_done"]
         rate = cur.rate()
         if rate and rate > 0 and r["phase"] in ("uploading", "retrying", "checking Proton"):
             r["rate"] = rate

@@ -263,6 +263,26 @@ try:
     fake_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
     print(f"batched folders OK: {len(skeleton_calls)} folder batches, live: {[s for s in sorted(live_seen) if 'folders' in s or 'files ·' in s][:4]}")
 
+    # --- one big file: live byte progress from the CLI's per-block log lines
+    (src / "big.zip").write_bytes(os.urandom(40 * 1024 * 1024))
+    fake_bin.write_text(f"#!/bin/sh\nFAKE_PD_SLOW=0.12 exec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
+    run_id = call("POST", f"/api/tasks/{tid}/run", {"kind": "backup"})["run_id"]
+    mids = []
+    for _ in range(200):
+        cur = call("GET", "/api/state")["current"]
+        if not cur:
+            break
+        if "sent" in (cur.get("current") or ""):
+            mids.append((cur["current"], cur["bytes_done"], cur["bytes_total"]))
+        time.sleep(0.15)
+    r = wait_run(run_id)
+    assert r["status"] == "success", r
+    partial = [m for m in mids if 0 < m[1] < m[2]]
+    assert partial, mids
+    assert any(re.search(r"[\d.]+ MB of 40\.0 MB sent", m[0]) for m in mids), mids
+    fake_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_proton_drive.py'} \"$@\"\n")
+    print(f"big file live progress OK: e.g. '{partial[len(partial) // 2][0]}'")
+
     # --- existing files on Proton (uploaded by another app): recognised, not re-uploaded
     adopt_src = work / "mnt" / "tank" / "adopt"
     adopt_dst = fake_root / "my-files" / "Existing"
@@ -327,7 +347,7 @@ try:
         "name", "local_path", "remote_path", "excludes", "file_strategy", "skip_thumbnails",
         "watch", "watch_delay", "verify_days", "enabled")}, "schedule": "0 4 1 1 *"})
     st = call("GET", "/api/state")
-    assert st["tasks"][0]["next_run"] > time.time() + 3600 and st["tasks"][0]["synced_files"] >= 17, st["tasks"][0]
+    assert st["tasks"][0]["next_run"] > time.time() + 3600 and st["tasks"][0]["synced_files"] >= 18, st["tasks"][0]
     call("PUT", "/api/settings", {"notify_url": "", "notify_on": {"failure": True, "auth": True, "success": False}})
     call("POST", "/api/settings/test-notify", {"notify_url": ""}, expect=400)
 

@@ -143,6 +143,7 @@ class RunContext:
         self.pool: cli.SessionPool | None = (
             cli.SessionPool(LOOKUP_SESSIONS) if os.environ.get("USE_CLI_SESSIONS", "1") == "1" else None)
         self.rate_samples: list[tuple[float, int]] = []
+        self.inflight_bytes = 0   # live bytes sent in the current CLI batch (from block log lines)
         self.dirs_checked = 0
         self.dirs_to_check = 0
         self.adopted = 0          # matched to existing Proton files by our own pre-check
@@ -170,7 +171,7 @@ class RunContext:
             if k in self.counters:
                 self.counters[k] = fields.pop(k)
         now = time.time()
-        b = self.counters["bytes_done"]
+        b = self.counters["bytes_done"] + self.inflight_bytes
         if not self.rate_samples or self.rate_samples[-1][1] != b or now - self.rate_samples[-1][0] > 5:
             self.rate_samples.append((now, b))
             cutoff = now - 300
@@ -253,6 +254,7 @@ def scan(task: dict, ctx: RunContext, full: bool) -> ScanResult:
 
 # ------------------------------------------------------------------ CLI activity
 ACTIVITY_POLL = float(os.environ.get("ACTIVITY_POLL", "2"))
+BLOCK_DONE = re.compile(r"block \d+: Uploaded$")
 LOG_LINE = re.compile(r"^\S+\s+(DEBUG|INFO|WARN|WARNING|ERROR)\s+(?:\[[^\]]*\]\s*)?(.*)$")
 
 
@@ -265,9 +267,14 @@ class CliActivity(threading.Thread):
     warnings into the run log.
     """
 
-    def __init__(self, ctx: "RunContext", label: str, total: int | None, unit: str):
+    BLOCK = 4 * 1024 * 1024  # Proton upload block size (FILE_CHUNK_SIZE in the SDK)
+
+    def __init__(self, ctx: "RunContext", label: str, total: int | None, unit: str, nbytes: int = 0):
         super().__init__(daemon=True)
-        self.ctx, self.label, self.total, self.unit = ctx, label, total, unit
+        self.ctx, self.label, self.total, self.unit, self.nbytes = ctx, label, total, unit, nbytes
+        self.blocks = 0
+        self.files_done = 0
+        self.noted_draft = False
         self.path = Path(os.environ.get("PROTON_DRIVE_CACHE_DIR", config.CONFIG_DIR / "proton-drive")) / "proton-drive.log"
         self.stop_event = threading.Event()
         self.folders = 0
@@ -312,6 +319,15 @@ class CliActivity(threading.Thread):
                 self.folders += 1
             elif msg.startswith("Getting file uploader") or msg.startswith("Getting file revision uploader"):
                 self.files += 1
+            elif BLOCK_DONE.search(msg):
+                self.blocks += 1
+            elif msg.endswith(": Upload succeeded"):
+                self.files_done += 1
+            elif "Deleting existing draft" in msg:
+                if not self.noted_draft:
+                    self.noted_draft = True
+                    self.ctx.log("  note: Proton is discarding an unfinished upload left by an earlier "
+                                 "cancelled run and starting that file again (the 422 above is part of this)")
             elif level in ("WARN", "WARNING", "ERROR"):
                 key = re.sub(r"[0-9a-zA-Z_-]{20,}|\d+", "#", msg)[:120]
                 n = self._seen_warn.get(key, 0) + 1
@@ -324,13 +340,22 @@ class CliActivity(threading.Thread):
 
     def _report(self) -> None:
         idle = time.time() - self.last_activity
-        done = self.folders if self.unit == "folders" else self.files
         parts = [self.label]
-        if self.total:
-            parts.append(f"{min(done, self.total):,}/{self.total:,} {self.unit}")
-        elif done:
-            parts.append(f"{done:,} {self.unit}")
-        parts.append("active" if idle < 10 else f"no activity for {int(idle)}s")
+        if self.unit == "folders":
+            if self.total:
+                parts.append(f"{min(self.folders, self.total):,}/{self.total:,} folders")
+        else:
+            sent = min(self.blocks * self.BLOCK, self.nbytes) if self.nbytes else self.blocks * self.BLOCK
+            self.ctx.inflight_bytes = sent
+            if not self.files and not self.blocks:
+                parts.append("reading file(s) to fingerprint them")
+            else:
+                if self.total and self.total > 1:
+                    parts.append(f"{min(self.files_done, self.total):,}/{self.total:,} files done")
+                parts.append(f"{human_bytes(sent)} of {human_bytes(self.nbytes)} sent" if self.nbytes
+                             else f"{human_bytes(sent)} sent")
+        # Uploads of a big file can go quiet between blocks; only flag real silences.
+        parts.append("active" if idle < 30 else f"no activity for {int(idle)}s")
         self.ctx.live = " · ".join(parts)
         self.ctx.progress(current=self.ctx.live)
         if idle > 600 and not self.warned_stall:
@@ -343,11 +368,12 @@ class CliActivity(threading.Thread):
         self.stop_event.set()
         self.join(5)
         self.ctx.live = None
+        self.ctx.inflight_bytes = 0
 
 
 # ------------------------------------------------------------------ CLI calls
 def _run_cli(ctx: RunContext, args: list[str], label: str = "", total: int | None = None,
-             unit: str = "files") -> tuple[int, dict | None, str]:
+             unit: str = "files", nbytes: int = 0) -> tuple[int, dict | None, str]:
     """Run a CLI command, stream output to the log, return (rc, json summary, raw)."""
     ctx.check_cancel()
     cmd = [config.PROTON_DRIVE_BIN, *args]
@@ -360,13 +386,13 @@ def _run_cli(ctx: RunContext, args: list[str], label: str = "", total: int | Non
     else:
         ctx.log("$ proton-drive " + " ".join(_short(a) for a in args))
     if ctx.pool is not None:
-        return _run_cli_session(ctx, args, label, total, unit)
+        return _run_cli_session(ctx, args, label, total, unit, nbytes)
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
         text=True, env=cli._env(), start_new_session=True, errors="replace",
     )
     ctx.proc = proc
-    mon = CliActivity(ctx, label or args[1], total, unit)
+    mon = CliActivity(ctx, label or args[1], total, unit, nbytes)
     mon.start()
     lines = []
     try:
@@ -399,9 +425,9 @@ def _run_cli(ctx: RunContext, args: list[str], label: str = "", total: int | Non
 
 
 def _run_cli_session(ctx: RunContext, args: list[str], label: str, total: int | None,
-                     unit: str) -> tuple[int, dict | None, str]:
+                     unit: str, nbytes: int = 0) -> tuple[int, dict | None, str]:
     """Same contract as _run_cli, but through the run's persistent CLI shell."""
-    mon = CliActivity(ctx, label or args[1], total, unit)
+    mon = CliActivity(ctx, label or args[1], total, unit, nbytes)
     mon.start()
     try:
         try:
@@ -704,7 +730,8 @@ def _upload_dir(ctx, task, root, d, group, listing_future, strategy, skip_thumbn
             args.append("-t")
         args += [str(root / d / f[1]) if d else str(root / f[1]) for f in ch]
         args.append(remote_for(task, d))
-        rc, summary, raw = _run_cli(ctx, args, label=batch_label, total=len(ch), unit="files")
+        rc, summary, raw = _run_cli(ctx, args, label=batch_label, total=len(ch), unit="files",
+                                    nbytes=sum(f[2] for f in ch))
         fail_names: dict[str, str] = {}
         if summary is None:
             err = raw.strip()[-300:] or f"exit code {rc}"

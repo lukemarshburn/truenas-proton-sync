@@ -146,6 +146,7 @@ class RunContext:
         self.inflight_bytes = 0   # live bytes sent in the current CLI batch (from block log lines)
         self.dirs_checked = 0
         self.dirs_to_check = 0
+        self.preview_summary: str | None = None
         self.adopted = 0          # matched to existing Proton files by our own pre-check
         self.uploaded = 0         # actually transferred by the CLI
         self.uploaded_bytes = 0
@@ -845,19 +846,90 @@ def run_backup(ctx: RunContext, full: bool = False) -> str:
 
 
 def run_preview(ctx: RunContext) -> str:
+    """Dry run: what a backup would do right now. Read-only on both sides.
+
+    Files the app has no record of are looked up on Proton (one listing per
+    folder), so files that are already there aren't reported as uploads.
+    Nothing is hashed; same-size files with different dates are reported as
+    "will be fingerprint-checked" because only the real run reads them.
+    """
     task = ctx.task
     assert task
     ctx.progress(force=True, status="running", phase="scanning", current="walking local folder")
     res = scan(task, ctx, full=False)
-    nbytes = sum(f[2] for f in res.changed)
-    ctx.log(f"Preview: {len(res.changed):,} of {res.total_files:,} files would be uploaded ({human_bytes(nbytes)})")
-    new_dirs = set(res.dirs) - db.known_dirs(task["id"])
-    ctx.log(f"{len(new_dirs):,} folder(s) would be created")
-    for d, n, s, _ in sorted(res.changed)[:2000]:
+    known_dirs = db.known_dirs(task["id"])
+    new_dirs = set(res.dirs) - known_dirs
+
+    by_dir: dict[str, list] = {}
+    for f in res.changed:
+        by_dir.setdefault(f[0], []).append(f)
+    lookups = sorted(d for d in by_dir if d in res.dirs_with_new)
+    ctx.dirs_to_check = len(lookups)
+    upload, already, maybe = [], [], []
+    root_missing = False
+    if lookups:
+        try:
+            root_missing = cli.list_folder_names_via(ctx.pool, task["remote_path"]) is None
+        except cli.NotLoggedIn:
+            raise
+        except Exception:  # noqa: BLE001
+            root_missing = False
+    remote_by_dir: dict[str, dict | None] = {}
+    if lookups and not root_missing:
+        ctx.log(f"Looking up {len(lookups):,} folder(s) on Proton")
+        with ThreadPoolExecutor(max_workers=max(1, LOOKUP_SESSIONS), thread_name_prefix="list") as pool:
+            futs = {d: pool.submit(cli.list_remote_files_via, ctx.pool, remote_for(task, d)) for d in lookups}
+            for n, d in enumerate(lookups, 1):
+                ctx.check_cancel()
+                ctx.progress(phase="checking Proton", current=f"folder {n:,}/{len(lookups):,}: {d or '.'}")
+                try:
+                    remote_by_dir[d] = futs[d].result()
+                except cli.NotLoggedIn:
+                    raise
+                except Exception:  # noqa: BLE001
+                    remote_by_dir[d] = None  # folder missing on Proton (or unreadable): treat as new
+    for d, files in by_dir.items():
+        remote = remote_by_dir.get(d) or {}
+        for f in files:
+            rf = remote.get(f[1])
+            if rf is None:
+                upload.append(f)
+            elif rf["size"] is not None and rf["size"] != f[2]:
+                upload.append(f)
+            elif rf["mtime"] is not None and abs(rf["mtime"] - f[3] / 1e9) < 2:
+                already.append(f)
+            elif rf["sha1"]:
+                maybe.append(f)
+            else:
+                upload.append(f)
+
+    up_bytes = sum(f[2] for f in upload)
+    ctx.log(f"Preview: {res.total_files:,} files on the NAS ({human_bytes(res.total_bytes)})")
+    ctx.log(f"  {res.total_files - len(res.changed):,} already backed up by this app")
+    if lookups:
+        ctx.log(f"  {len(already):,} already on Proton (same size and date) - will be recorded, not uploaded")
+        if maybe:
+            ctx.log(f"  {len(maybe):,} on Proton with the same size but a different date - will be fingerprint-"
+                    f"checked and only uploaded if the content differs ({human_bytes(sum(f[2] for f in maybe))})")
+    ctx.log(f"  {len(upload):,} would be uploaded ({human_bytes(up_bytes)})")
+    ctx.log(f"  {len(new_dirs):,} folder(s) the app hasn't seen yet (created on Proton if missing)")
+    if res.excluded:
+        ctx.log(f"  {res.excluded:,} excluded by your patterns")
+    big = sorted(upload, key=lambda f: -f[2])[:20]
+    if big:
+        ctx.log("Largest uploads:")
+        for d, n, s, _ in big:
+            ctx.log(f"  + {join_rel(d, n)} ({human_bytes(s)})")
+    ctx.log("Files that would be uploaded:")
+    for d, n, s, _ in sorted(upload)[:2000]:
         ctx.log(f"  + {join_rel(d, n)} ({human_bytes(s)})")
-    if len(res.changed) > 2000:
-        ctx.log(f"  … and {len(res.changed) - 2000:,} more")
-    ctx.progress(force=True, files_total=len(res.changed), bytes_total=nbytes)
+    if len(upload) > 2000:
+        ctx.log(f"  … and {len(upload) - 2000:,} more")
+    ctx.progress(force=True, files_total=len(upload), bytes_total=up_bytes,
+                 files_skipped=len(already))
+    ctx.preview_summary = (f"{len(upload):,} files ({human_bytes(up_bytes)}) would upload"
+                           + (f", {len(already):,} already on Proton" if already else "")
+                           + (f", {len(maybe):,} to fingerprint-check" if maybe else ""))
     return "success"
 
 

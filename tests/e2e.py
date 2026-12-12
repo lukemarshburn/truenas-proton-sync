@@ -307,6 +307,15 @@ try:
     t_adopt = call("POST", "/api/tasks", {"name": "Adopt", "local_path": str(adopt_src),
                                           "remote_path": "/my-files/Existing", "schedule": "manual"})
     sessions_file = fake_root / ".state" / "sessions"
+    # Preview must ask Proton too, not just the app's own records
+    r = wait_run(call("POST", f"/api/tasks/{t_adopt['id']}/run", {"kind": "preview"})["run_id"])
+    plog = call("GET", f"/api/runs/{r['id']}/log")
+    assert r["status"] == "success", (r, plog)
+    assert "2 already on Proton (same size and date)" in plog, plog
+    assert "2 on Proton with the same size but a different date" in plog, plog
+    assert "3 would be uploaded" in plog, plog
+    assert r["message"].startswith("3 files") and "2 already on Proton" in r["message"], r["message"]
+    print(f"preview with Proton lookup OK: '{r['message']}'")
     sess_before = len(sessions_file.read_text().splitlines()) if sessions_file.exists() else 0
     m = calls_mark()
     r = wait_run(call("POST", f"/api/tasks/{t_adopt['id']}/run", {"kind": "backup"})["run_id"])

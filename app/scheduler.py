@@ -136,7 +136,8 @@ class Scheduler:
                 c = ctx.counters
                 if not message:
                     if kind == "preview":
-                        message = f"{c['files_total']:,} files ({engine.human_bytes(c['bytes_total'])}) would upload"
+                        message = ctx.preview_summary or (
+                            f"{c['files_total']:,} files ({engine.human_bytes(c['bytes_total'])}) would upload")
                     elif kind in ("backup", "verify"):
                         message = (f"{ctx.uploaded:,} uploaded ({engine.human_bytes(ctx.uploaded_bytes)})"
                                    + (f", {c['files_skipped']:,} already on Proton" if c["files_skipped"] else "")

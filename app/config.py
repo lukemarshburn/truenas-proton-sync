@@ -40,6 +40,10 @@ DEFAULT_EXCLUDES = [
     "**/.recycle/**",
     "**/*.tmp",
     "**/~$*",
+    "**/.hist/**",       # copyparty upload database + thumbnails
+    "**/.wdtmp/**",      # copyparty WebDAV temp files
+    "**/.stfolder/**",   # Syncthing marker
+    "**/.stversions/**", # Syncthing old versions
 ]
 
 

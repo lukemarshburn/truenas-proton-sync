@@ -43,10 +43,17 @@ Sign-in uses Proton's device-login page. The UI shows a link and a QR code, and 
 3. Open `http://<truenas-ip>:8099`, set a web UI password, and click **Sign in to Proton**.
 4. Click **+ New task**, pick a folder under `/mnt/…`, pick a Proton folder, and set a schedule. Run **Preview** first, then **Sync now**.
 
-**App icon on the TrueNAS Apps page.** Custom apps get a generic icon. To use ProtonSync's, run this in the TrueNAS shell after installing (replace `protonsync` if you named the app differently), then reload the Apps page:
+**App icon on the TrueNAS Apps page.** Custom apps are created without an icon. To add ProtonSync's, run this in the TrueNAS shell (replace `protonsync` if you named the app differently), then hard-refresh the Apps page. Updating the app resets it, so run it again after each update.
 
 ```bash
-sudo sed -i 's#^\(  icon:\).*#\1 https://raw.githubusercontent.com/lukemarshburn/truenas-proton-sync/main/app/static/icon.svg#' /mnt/.ix-apps/app_configs/protonsync/metadata.yaml
+sudo python3 - <<'EOF'
+import yaml
+p = "/mnt/.ix-apps/app_configs/protonsync/metadata.yaml"
+d = yaml.safe_load(open(p))
+d.setdefault("metadata", {})["icon"] = "https://raw.githubusercontent.com/lukemarshburn/truenas-proton-sync/main/app/static/icon.svg"
+yaml.safe_dump(d, open(p, "w"), default_flow_style=False, sort_keys=False)
+EOF
+sudo midclt call -j app.metadata_generate >/dev/null 2>&1 || sudo midclt call -j app.metadata.generate >/dev/null
 ```
 
 The container runs as root, but your data is mounted `:ro`. To run as the `apps` user instead, add `user: "568:568"` and make sure that user can read the datasets and write `/config`.

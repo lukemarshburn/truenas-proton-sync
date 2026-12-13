@@ -147,6 +147,8 @@ class RunContext:
         self.dirs_checked = 0
         self.dirs_to_check = 0
         self.preview_summary: str | None = None
+        self.deleted = 0
+        self.deletion_note: str | None = None
         self.adopted = 0          # matched to existing Proton files by our own pre-check
         self.uploaded = 0         # actually transferred by the CLI
         self.uploaded_bytes = 0
@@ -771,8 +773,124 @@ def _upload_dir(ctx, task, root, d, group, listing_future, strategy, skip_thumbn
     return failed_out
 
 
+# ------------------------------------------------------------------ mirror deletions
+TRASH_BATCH = 50
+
+
+@dataclass
+class DeletionPlan:
+    dirs: list[str] = field(default_factory=list)              # top-most folders gone locally
+    files: list[tuple[str, str, int]] = field(default_factory=list)  # files gone (outside those folders)
+    affected_files: int = 0
+    affected_bytes: int = 0
+    recorded_files: int = 0
+    blocked: str | None = None
+
+    @property
+    def empty(self) -> bool:
+        return not self.dirs and not self.files
+
+
+def plan_deletions(task: dict, allow_mass_delete: bool = False) -> DeletionPlan:
+    """Work out what disappeared from the NAS since it was backed up.
+
+    Only paths this app itself recorded are candidates, so files that exist on
+    Proton but were never part of this task are never touched. A path counts
+    as deleted only when it is really gone from disk (not merely excluded or
+    unreadable).
+    """
+    root = Path(task["local_path"])
+    plan = DeletionPlan()
+    known = db.all_known_files(task["id"])
+    plan.recorded_files = len(known)
+    gone_dirs = {d for d in db.known_dirs(task["id"]) if d and not (root / d).is_dir()}
+    plan.dirs = sorted(d for d in gone_dirs
+                       if not any(d.startswith(g + "/") for g in gone_dirs if g != d))
+
+    def under_gone_dir(d: str) -> bool:
+        return any(d == g or d.startswith(g + "/") for g in plan.dirs)
+
+    for d, n, size in known:
+        local = root / d / n if d else root / n
+        if os.path.lexists(local) and not local.is_dir():
+            continue
+        plan.affected_files += 1
+        plan.affected_bytes += size
+        if not under_gone_dir(d):
+            plan.files.append((d, n, size))
+
+    pct = task.get("delete_guard_pct", 10) or 0
+    if not plan.empty and pct > 0 and not allow_mass_delete and plan.recorded_files:
+        limit = max(20, plan.recorded_files * pct / 100)
+        if plan.affected_files > limit:
+            plan.blocked = (f"{plan.affected_files:,} of {plan.recorded_files:,} backed-up files "
+                            f"({100 * plan.affected_files / plan.recorded_files:.0f}%) are gone from the NAS, "
+                            f"over the {pct}% safety limit")
+    return plan
+
+
+def _cli_text(ctx: RunContext, args: list[str]) -> str:
+    ctx.check_cancel()
+    if ctx.pool is not None:
+        try:
+            return ctx.pool.transfer.run(args)
+        except cli.SessionDead:
+            if ctx.cancel_event.is_set():
+                raise Cancelled() from None
+            return ctx.pool.transfer.run(args)
+    rc, out, err = cli.run(args, timeout=600)
+    return out + err
+
+
+def trash_remote(ctx: RunContext, paths: list[str]) -> set[str]:
+    """Move remote paths to Proton's trash. Returns the paths that are gone from Drive."""
+    if not paths:
+        return set()
+    out = _cli_text(ctx, ["filesystem", "trash", "--json", *paths])
+    if cli.looks_logged_out(out) and "[" not in out:
+        raise cli.NotLoggedIn(out.strip()[-300:])
+    try:
+        results = cli.parse_json_output(out)
+    except cli.CliError:
+        results = None
+    if isinstance(results, list) and len(results) == len(paths) and all(r.get("ok") for r in results):
+        return set(paths)
+    if len(paths) == 1:
+        if isinstance(results, list) and results and results[0].get("ok"):
+            return set(paths)
+        if "not found" in out.lower():
+            return set(paths)  # already gone on Proton (deleted there, or by an earlier run)
+        ctx.log(f"FAIL trashing {paths[0]}: {out.strip()[-300:]}")
+        return set()
+    done: set[str] = set()
+    for p in paths:  # find out which ones failed
+        done |= trash_remote(ctx, [p])
+    return done
+
+
+def apply_deletions(ctx: RunContext, task: dict, plan: DeletionPlan) -> int:
+    """Trash deleted folders and files on Proton. Returns how many failed."""
+    jobs = [("dir", d, remote_for(task, d)) for d in plan.dirs] + \
+           [("file", (d, n), f"{remote_for(task, d)}/{n}") for d, n, _ in plan.files]
+    failed = 0
+    for i in range(0, len(jobs), TRASH_BATCH):
+        batch = jobs[i:i + TRASH_BATCH]
+        ctx.progress(phase="deleting", current=f"moving {min(i + len(batch), len(jobs)):,}/{len(jobs):,} "
+                                                f"item(s) to Proton trash")
+        ok = trash_remote(ctx, [j[2] for j in batch])
+        gone_dirs = [j[1] for j in batch if j[0] == "dir" and j[2] in ok]
+        gone_files = [j[1] for j in batch if j[0] == "file" and j[2] in ok]
+        db.forget_paths(task["id"], files=gone_files, dirs=gone_dirs)
+        for j in batch:
+            if j[2] in ok:
+                ctx.log(f"  trashed {'folder ' if j[0] == 'dir' else ''}{j[2]}")
+        failed += len(batch) - len([j for j in batch if j[2] in ok])
+        ctx.deleted += len([j for j in batch if j[2] in ok])
+    return failed
+
+
 # ------------------------------------------------------------------ run kinds
-def run_backup(ctx: RunContext, full: bool = False) -> str:
+def run_backup(ctx: RunContext, full: bool = False, allow_mass_delete: bool = False) -> str:
     task = ctx.task
     assert task
     tid = task["id"]
@@ -787,10 +905,19 @@ def run_backup(ctx: RunContext, full: bool = False) -> str:
         ctx.log(f"WARN unreadable: {err}")
     ctx.progress(force=True, files_total=len(res.changed), bytes_total=sum(f[2] for f in res.changed))
 
+    plan = DeletionPlan()
+    if task.get("mirror_deletes") and not res.errors:
+        plan = plan_deletions(task, allow_mass_delete)
+        if not plan.empty:
+            ctx.log(f"Mirror deletions: {len(plan.dirs):,} folder(s) and {len(plan.files):,} file(s) were deleted "
+                    f"on the NAS ({plan.affected_files:,} files, {human_bytes(plan.affected_bytes)} in total)")
+    elif task.get("mirror_deletes") and res.errors:
+        ctx.log("WARN some folders could not be read, so deletions are skipped this run to be safe")
+
     known_dirs = set() if full else db.known_dirs(tid)
     new_dirs = set(res.dirs) - known_dirs
 
-    if not res.changed and not new_dirs:
+    if not res.changed and not new_dirs and plan.empty:
         ctx.log("Everything is up to date.")
         return "success"
 
@@ -831,6 +958,19 @@ def run_backup(ctx: RunContext, full: bool = False) -> str:
         failed = upload_chunks(ctx, task, failed, task.get("skip_thumbnails", False), retry_round=True)
         ctx.log(f"Retry pass: {before - len(failed)} recovered, {len(failed)} still failing")
 
+    delete_failed = 0
+    if not plan.empty:
+        if plan.blocked:
+            ctx.deletion_note = f"deletions blocked: {plan.blocked}"
+            ctx.log(f"WARN Deletions NOT applied: {plan.blocked}. If this is intended, use "
+                    f"'Sync and allow deletions' on the task, or raise the safety limit. If it isn't "
+                    f"(e.g. a dataset is not mounted), fix that first; nothing was deleted on Proton.")
+        elif failed:
+            ctx.log("Deletions postponed to the next run because some uploads failed")
+        else:
+            ctx.log(f"Moving {len(plan.dirs) + len(plan.files):,} item(s) to Proton trash")
+            delete_failed = apply_deletions(ctx, task, plan)
+
     if full and not failed:
         with db.tx() as c:
             c.execute("UPDATE tasks SET last_verify=? WHERE id=?", (time.time(), tid))
@@ -841,8 +981,11 @@ def run_backup(ctx: RunContext, full: bool = False) -> str:
 
     up = ctx.counters
     ctx.log(f"Done: {ctx.uploaded:,} uploaded ({human_bytes(ctx.uploaded_bytes)}), "
-            f"{up['files_skipped']:,} already on Proton, {len(failed):,} failed")
-    return "partial" if failed or res.errors else "success"
+            f"{up['files_skipped']:,} already on Proton, {len(failed):,} failed"
+            + (f", {ctx.deleted:,} moved to Proton trash" if ctx.deleted else "")
+            + (f", {delete_failed:,} could not be trashed" if delete_failed else ""))
+    blocked = bool(plan.blocked and not plan.empty)
+    return "partial" if failed or res.errors or delete_failed or blocked else "success"
 
 
 def run_preview(ctx: RunContext) -> str:
@@ -915,6 +1058,21 @@ def run_preview(ctx: RunContext) -> str:
     ctx.log(f"  {len(new_dirs):,} folder(s) the app hasn't seen yet (created on Proton if missing)")
     if res.excluded:
         ctx.log(f"  {res.excluded:,} excluded by your patterns")
+    if task.get("mirror_deletes"):
+        plan = plan_deletions(task)
+        if plan.empty:
+            ctx.log("  Mirror deletions: nothing was deleted on the NAS")
+        else:
+            ctx.log(f"  Mirror deletions: {len(plan.dirs):,} folder(s) and {len(plan.files):,} file(s) would be "
+                    f"moved to Proton trash ({plan.affected_files:,} files, {human_bytes(plan.affected_bytes)})")
+            if plan.blocked:
+                ctx.log(f"  WARN a normal sync would NOT apply these: {plan.blocked}")
+            for d in plan.dirs[:200]:
+                ctx.log(f"  - {d}/  (folder)")
+            for d, n, sz in plan.files[:1000]:
+                ctx.log(f"  - {join_rel(d, n)} ({human_bytes(sz)})")
+            ctx.deletion_note = (f"{plan.affected_files:,} would be moved to Proton trash"
+                                 + (" (blocked by safety limit)" if plan.blocked else ""))
     big = sorted(upload, key=lambda f: -f[2])[:20]
     if big:
         ctx.log("Largest uploads:")
@@ -929,7 +1087,8 @@ def run_preview(ctx: RunContext) -> str:
                  files_skipped=len(already))
     ctx.preview_summary = (f"{len(upload):,} files ({human_bytes(up_bytes)}) would upload"
                            + (f", {len(already):,} already on Proton" if already else "")
-                           + (f", {len(maybe):,} to fingerprint-check" if maybe else ""))
+                           + (f", {len(maybe):,} to fingerprint-check" if maybe else "")
+                           + (f", {ctx.deletion_note}" if ctx.deletion_note else ""))
     return "success"
 
 

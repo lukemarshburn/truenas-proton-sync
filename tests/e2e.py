@@ -342,6 +342,68 @@ try:
     call("DELETE", f"/api/tasks/{t_adopt['id']}")
     print(f"existing files OK: '{first_msg}', uploaded only {sorted(sent)}; {n_cmds} commands over {n_sess} CLI session(s)")
 
+    # --- mirror deletions (off by default, opt-in per task, with a safety limit)
+    msrc = work / "mnt" / "tank" / "mirror"
+    mdst = fake_root / "my-files" / "Mirror"
+    (msrc / "keep").mkdir(parents=True)
+    (msrc / "old folder" / "deep").mkdir(parents=True)
+    for i in range(30):
+        (msrc / "keep" / f"k{i}.txt").write_text(f"k{i}")
+    (msrc / "a.txt").write_text("a")
+    (msrc / "b.txt").write_text("b")
+    (msrc / "old folder" / "x.txt").write_text("x")
+    (msrc / "old folder" / "deep" / "y.txt").write_text("y")
+    tm = call("POST", "/api/tasks", {"name": "Mirror", "local_path": str(msrc), "remote_path": "/my-files/Mirror",
+                                     "schedule": "manual"})
+    assert tm["mirror_deletes"] is False and tm["delete_guard_pct"] == 10, tm   # default OFF
+    r = wait_run(call("POST", f"/api/tasks/{tm['id']}/run", {"kind": "backup"})["run_id"])
+    assert r["status"] == "success" and (mdst / "old folder" / "deep" / "y.txt").exists(), r
+    (mdst / "remote-only.txt").write_text("not ours")          # on Proton, never part of this task
+    # default off: deleting locally removes nothing remotely
+    (msrc / "b.txt").unlink()
+    r = wait_run(call("POST", f"/api/tasks/{tm['id']}/run", {"kind": "backup"})["run_id"])
+    assert (mdst / "b.txt").exists(), "deleted remotely while mirror deletions was off"
+    # turn it on
+    body = {k: tm[k] for k in ("name", "local_path", "remote_path", "schedule", "enabled", "excludes",
+                               "file_strategy", "skip_thumbnails", "watch", "watch_delay", "verify_days")}
+    tm = call("PUT", f"/api/tasks/{tm['id']}", {**body, "mirror_deletes": True, "delete_guard_pct": 10})
+    assert tm["mirror_deletes"] is True
+    import shutil as _sh
+    _sh.rmtree(msrc / "old folder")
+    (msrc / "a.txt").unlink()
+    r = wait_run(call("POST", f"/api/tasks/{tm['id']}/run", {"kind": "preview"})["run_id"])
+    plog = call("GET", f"/api/runs/{r['id']}/log")
+    assert "1 folder(s) and 2 file(s) would be moved to Proton trash" in plog, plog
+    assert (mdst / "a.txt").exists(), "preview must not delete"
+    m = calls_mark()
+    r = wait_run(call("POST", f"/api/tasks/{tm['id']}/run", {"kind": "backup"})["run_id"])
+    log = call("GET", f"/api/runs/{r['id']}/log")
+    assert r["status"] == "success" and "4 moved to Proton trash" not in r["message"], (r, log)
+    assert "3 moved to Proton trash" in r["message"], (r["message"], log)
+    assert not (mdst / "old folder").exists() and not (mdst / "a.txt").exists() and not (mdst / "b.txt").exists()
+    assert (mdst / "remote-only.txt").exists() and (mdst / "keep" / "k5.txt").exists()
+    trashed = sorted(p.name.split("-", 1)[1] for p in (fake_root / ".trash").iterdir())
+    assert {"old folder", "a.txt", "b.txt"} <= set(trashed), trashed
+    trash_calls = [l for l in (fake_root / ".calls").read_text().splitlines()[m:] if '"trash"' in l]
+    assert len(trash_calls) == 1, trash_calls      # one batched call for folder + files
+    # already deleted on Proton too: not an error
+    (msrc / "keep" / "k0.txt").unlink()
+    (mdst / "keep" / "k0.txt").unlink()
+    r = wait_run(call("POST", f"/api/tasks/{tm['id']}/run", {"kind": "backup"})["run_id"])
+    assert r["status"] == "success", (r, call("GET", f"/api/runs/{r['id']}/log"))
+    # safety limit: a "missing dataset" style mass disappearance is held back
+    hidden = work / "hidden-keep"
+    _sh.move(str(msrc / "keep"), str(hidden))
+    r = wait_run(call("POST", f"/api/tasks/{tm['id']}/run", {"kind": "backup"})["run_id"])
+    assert r["status"] == "partial" and "deletions blocked" in r["message"], r
+    assert (mdst / "keep" / "k5.txt").exists(), "safety limit did not hold back deletions"
+    r = wait_run(call("POST", f"/api/tasks/{tm['id']}/run", {"kind": "backup", "allow_mass_delete": True})["run_id"])
+    assert r["status"] == "success" and not (mdst / "keep").exists(), (r, call("GET", f"/api/runs/{r['id']}/log"))
+    assert (mdst / "remote-only.txt").exists()
+    call("DELETE", f"/api/tasks/{tm['id']}")
+    print(f"mirror deletions OK: off by default, preview, folder+files trashed in 1 call, "
+          f"remote-only file kept, safety limit held back then allowed")
+
     # --- restore
     rid = call("POST", "/api/restore", {"remote_path": "/my-files/NAS Backup/data/docs",
                                         "local_target": str(restore / "r1")})["run_id"]

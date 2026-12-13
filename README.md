@@ -18,7 +18,7 @@ It's built on Proton's **official Proton Drive CLI** (the same SDK as Proton's o
 | Change detection | rclone lists the remote every run | Local state DB: an unchanged NAS costs **zero** API calls |
 | Interrupted run | starts over | resumes; every uploaded file is recorded right away |
 | Changed files | overwritten | uploaded as a **new Proton revision** (history kept) |
-| Deleted on NAS | deleted remotely in SYNC mode | **never deleted** on Proton (backup mode) |
+| Deleted on NAS | deleted remotely in SYNC mode | kept on Proton by default; optional per-task **Mirror deletions** moves them to Proton trash, with a safety limit |
 | Near-real-time | ✗ | optional **live sync** (inotify, debounced) |
 | Integrity re-check | ✗ | periodic **full verify** (SHA-1 vs Proton), catches files deleted remotely |
 | Dry run | basic | **Preview** lists every file that would upload |
@@ -57,6 +57,16 @@ sudo midclt call -j app.metadata_generate >/dev/null 2>&1 || sudo midclt call -j
 ```
 
 The container runs as root, but your data is mounted `:ro`. To run as the `apps` user instead, add `user: "568:568"` and make sure that user can read the datasets and write `/config`.
+
+## Mirror deletions (optional)
+
+Off by default. Turn it on per task in the task editor. When it's on, files and folders deleted on the NAS are moved to **Proton Drive's trash**, not deleted outright:
+
+- Only paths this task uploaded or recognised are touched. Anything else on Proton is left alone.
+- A path counts as deleted only if it's really gone from disk. Newly excluded or unreadable files don't count, and a run with unreadable folders skips deletions entirely.
+- **Safety limit** (default 10%): if more than that share of the backed-up files disappears at once, for example because a dataset isn't mounted, the deletions are held back, the run is marked partial, and you get a notification. A **Sync and allow deletions** button on the task applies them once.
+- Deletions run after uploads. If any upload failed, they wait for the next run, so a moved file is never trashed before its new copy is up.
+- **Preview** lists what would be trashed.
 
 ## Tips
 

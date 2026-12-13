@@ -60,7 +60,8 @@ class Scheduler:
     # ------------------------------------------------------------ queue
     def enqueue(self, task_id: int | None, kind: str, trigger: str, **params) -> int:
         with self.lock:
-            if task_id is not None and kind in ("backup", "verify") and task_id in self.pending:
+            if (task_id is not None and kind in ("backup", "verify") and task_id in self.pending
+                    and not params.get("allow_mass_delete")):
                 return self.pending[task_id]
             if (task_id is not None and kind in ("backup", "verify") and self.current
                     and self.current.task and self.current.task["id"] == task_id
@@ -106,10 +107,11 @@ class Scheduler:
             self.current = ctx
             status, message = "failed", ""
             try:
+                allow = bool(params.get("allow_mass_delete"))
                 if kind == "backup":
-                    status = engine.run_backup(ctx, full=False)
+                    status = engine.run_backup(ctx, full=False, allow_mass_delete=allow)
                 elif kind == "verify":
-                    status = engine.run_backup(ctx, full=True)
+                    status = engine.run_backup(ctx, full=True, allow_mass_delete=allow)
                 elif kind == "preview":
                     status = engine.run_preview(ctx)
                 elif kind == "restore":
@@ -141,7 +143,9 @@ class Scheduler:
                     elif kind in ("backup", "verify"):
                         message = (f"{ctx.uploaded:,} uploaded ({engine.human_bytes(ctx.uploaded_bytes)})"
                                    + (f", {c['files_skipped']:,} already on Proton" if c["files_skipped"] else "")
-                                   + (f", {c['files_failed']:,} failed" if c["files_failed"] else ""))
+                                   + (f", {ctx.deleted:,} moved to Proton trash" if ctx.deleted else "")
+                                   + (f", {c['files_failed']:,} failed" if c["files_failed"] else "")
+                                   + (f"; {ctx.deletion_note}" if ctx.deletion_note else ""))
                     else:
                         message = (f"{c['files_done']:,} files, {engine.human_bytes(c['bytes_done'])}"
                                    + (f", {c['files_failed']:,} failed" if c["files_failed"] else ""))

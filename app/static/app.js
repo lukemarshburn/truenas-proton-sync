@@ -226,7 +226,7 @@ function taskCard(t) {
   let prog = "";
   if (running) {
     const pct = running.bytes_total ? Math.min(100, (100 * running.bytes_done) / running.bytes_total) : 0;
-    const indet = ["scanning", "preparing", "creating folders", "checking Proton", "waiting to retry"].includes(running.phase) || !running.files_total;
+    const indet = ["scanning", "preparing", "creating folders", "checking Proton", "waiting to retry", "deleting"].includes(running.phase) || !running.files_total;
     prog = `<div class="progress">
       <div class="bar ${indet ? "indet" : ""}"><div style="width:${pct}%"></div></div>
       <div class="row"><span><b>${esc(running.phase || "")}</b>${running.files_total ? ` · ${fmtNum(running.files_done)} / ${fmtNum(running.files_total)} files · ${fmtBytes(running.bytes_done)} / ${fmtBytes(running.bytes_total)}` : ""}${running.files_skipped ? ` · ${fmtNum(running.files_skipped)} already on Proton` : ""}${running.files_failed ? ` · <span class="s-err">${fmtNum(running.files_failed)} failed</span>` : ""}</span>
@@ -239,11 +239,13 @@ function taskCard(t) {
       <div class="task-title">${esc(t.name)}</div>${status}
       ${t.watch ? `<span class="pill" title="Watching for file changes">● Live${t.watch_status && t.watch_status !== "ok" ? " ⚠" : ""}</span>` : ""}
       ${!t.enabled ? `<span class="pill">Disabled</span>` : ""}
+      ${t.mirror_deletes ? `<span class="pill s-warn" title="Files deleted on the NAS are moved to Proton trash">Mirror deletions</span>` : ""}
       <div class="spacer"></div>
       ${running ? `<button class="btn sm danger" data-act="cancel" data-id="${running.id}">■ Cancel</button>`
         : `<button class="btn sm primary" data-act="backup" data-id="${t.id}" ${busy ? "disabled" : ""}>↑ Sync now</button>
            <button class="btn sm" data-act="preview" data-id="${t.id}" ${busy ? "disabled" : ""} title="List what would be uploaded, without uploading">Preview</button>
-           <button class="btn sm" data-act="verify" data-id="${t.id}" ${busy ? "disabled" : ""} title="Re-check every file against Proton Drive">Verify</button>`}
+           <button class="btn sm" data-act="verify" data-id="${t.id}" ${busy ? "disabled" : ""} title="Re-check every file against Proton Drive">Verify</button>
+           ${t.mirror_deletes && last && (last.message || "").includes("deletions blocked") ? `<button class="btn sm danger" data-act="allowdel" data-id="${t.id}" ${busy ? "disabled" : ""} title="Run once and apply the deletions the safety limit held back">Sync and allow deletions</button>` : ""}`}
       <button class="btn sm" data-act="edit" data-id="${t.id}">Edit</button>
     </div>
     <div class="paths"><span>${esc(t.local_path)}</span><span class="arrow">→</span><span>☁ ${esc(t.remote_path)}</span></div>
@@ -260,6 +262,13 @@ async function taskAction(id, act) {
   try {
     if (act === "edit") return openTaskEditor(S.state.tasks.find((t) => t.id === id));
     if (act === "cancel") { await api(`/api/runs/${id}/cancel`, { method: "POST" }); toast("Cancelling…"); return refresh(); }
+    if (act === "allowdel") {
+      const t = S.state.tasks.find((x) => x.id === id);
+      if (!confirm(`The last sync held back deletions:\n\n${t.last_run.message}\n\nRun once and move those files to Proton trash? Check the Preview log first if you're unsure. If a dataset isn't mounted, fix that instead.`)) return;
+      const r = await api(`/api/tasks/${id}/run`, { method: "POST", body: { kind: "backup", allow_mass_delete: true } });
+      toast(`Sync with deletions queued (run #${r.run_id})`, "ok");
+      return refresh();
+    }
     if (act === "verify" && !confirm("A full verify re-hashes every local file and checks it against Proton Drive. Missing or changed files are re-uploaded. This can take a long time on large datasets. Continue?")) return;
     const r = await api(`/api/tasks/${id}/run`, { method: "POST", body: { kind: act } });
     toast(`${KIND[act]} queued (run #${r.run_id})`, "ok");
@@ -449,7 +458,7 @@ async function openTaskEditor(task) {
   const t = task || {
     name: "", local_path: "", remote_path: "/my-files/TrueNAS", schedule: "0 3 * * *", enabled: true,
     excludes: S.settings.default_excludes, file_strategy: "revision", skip_thumbnails: false, watch: false,
-    watch_delay: 120, verify_days: 30,
+    watch_delay: 120, verify_days: 30, mirror_deletes: false, delete_guard_pct: 10,
   };
   const m = modal(task ? `Edit “${esc(t.name)}”` : "New sync task", `
     <label class="field"><span>Name</span><input type="text" id="f-name" value="${esc(t.name)}" placeholder="e.g. Photos"></label>
@@ -457,7 +466,7 @@ async function openTaskEditor(task) {
       <input type="text" id="f-local" value="${esc(t.local_path)}" placeholder="/mnt/tank/photos"><button class="btn" id="f-local-b">Browse…</button></div></label>
     <label class="field"><span>Proton Drive folder</span><div class="input-btn">
       <input type="text" id="f-remote" value="${esc(t.remote_path)}"><button class="btn" id="f-remote-b">Browse…</button></div>
-      <div class="hint">Missing folders are created automatically. Files on Proton are never deleted by this app.</div></label>
+      <div class="hint">Missing folders are created automatically. Nothing on Proton is deleted unless you turn on Mirror deletions below.</div></label>
     <label class="field"><span>Schedule (cron)</span><input type="text" id="f-sched" value="${esc(t.schedule)}">
       <div class="presets">${PRESETS.map(([l, c]) => `<button class="btn sm" data-cron="${c}">${l}</button>`).join("")}</div>
       <div class="hint" id="f-sched-h"></div></label>
@@ -469,6 +478,15 @@ async function openTaskEditor(task) {
         <option value="replace" ${t.file_strategy === "replace" ? "selected" : ""}>Replace (old copy goes to Proton trash)</option></select></label>
       <label class="field"><span>Full verify every N days (0 = never)</span><input type="number" id="f-verify" value="${t.verify_days}" min="0">
         <div class="hint">Re-checks every file against Proton, which catches files deleted on the Proton side.</div></label>
+    </div>
+    <div class="danger-box">
+      <label class="check" style="margin-bottom:6px"><input type="checkbox" id="f-mirror" ${t.mirror_deletes ? "checked" : ""}><span><b>Mirror deletions</b> (off by default)
+        <small>When a file or folder is deleted on the NAS, move it to Proton Drive's trash too. Only files this task uploaded or recognised are affected; anything else on Proton is never touched. Items go to Proton's trash, not straight to permanent deletion, so they can be restored from there while they remain in the trash.</small></span></label>
+      <div id="f-mirror-opts" style="display:${t.mirror_deletes ? "block" : "none"}">
+        <label class="field" style="margin:8px 0 0 26px"><span>Safety limit: hold back deletions when more than this % of the backed-up files disappear at once (0 = no limit)</span>
+          <input type="number" id="f-guard" value="${t.delete_guard_pct ?? 10}" min="0" max="100" style="max-width:120px">
+          <div class="hint">Protects you if a dataset isn't mounted or a folder is moved. Held-back deletions show a "Sync and allow deletions" button on the task.</div></label>
+      </div>
     </div>
     <label class="check"><input type="checkbox" id="f-thumb" ${t.skip_thumbnails ? "checked" : ""}><span>Skip image thumbnails<small>Uploads go faster, but Proton shows no previews.</small></span></label>
     <label class="check"><input type="checkbox" id="f-en" ${t.enabled ? "checked" : ""}><span>Enabled</span></label>
@@ -487,12 +505,19 @@ async function openTaskEditor(task) {
     if (S.state.auth.state !== "ok") return toast("Sign in to Proton first to browse. You can also type a path.", "err");
     openPicker({ title: "Choose Proton Drive folder", remote: true, start: "/my-files", onPick: (p) => (q("#f-remote").value = p) });
   };
+  q("#f-mirror").onchange = (e) => {
+    if (e.target.checked && !confirm("Turn on mirror deletions?\n\nFrom the next sync, anything you delete on the NAS is moved to Proton Drive's trash as well. Your Proton copy then no longer protects you against accidental deletions on the NAS, apart from what is still in Proton's trash.\n\nRun Preview after enabling to see what would be deleted.")) {
+      e.target.checked = false;
+    }
+    q("#f-mirror-opts").style.display = e.target.checked ? "block" : "none";
+  };
   q("#f-save").onclick = async () => {
     const body = {
       name: q("#f-name").value.trim(), local_path: q("#f-local").value.trim(), remote_path: q("#f-remote").value.trim(),
       schedule: q("#f-sched").value.trim(), enabled: q("#f-en").checked, file_strategy: q("#f-strat").value,
       skip_thumbnails: q("#f-thumb").checked, watch: q("#f-watch").checked, watch_delay: +q("#f-wdelay").value || 120,
       verify_days: +q("#f-verify").value || 0, excludes: q("#f-ex").value.split("\n"),
+      mirror_deletes: q("#f-mirror").checked, delete_guard_pct: Math.max(0, Math.min(100, +q("#f-guard").value || 0)),
     };
     if (task && (task.local_path !== body.local_path || task.remote_path !== body.remote_path) &&
         !confirm("Changing the local or remote folder resets this task's sync state, so the next run re-checks every file. Continue?")) return;

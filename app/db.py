@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     watch INTEGER NOT NULL DEFAULT 0,
     watch_delay INTEGER NOT NULL DEFAULT 120,
     verify_days INTEGER NOT NULL DEFAULT 30,
+    mirror_deletes INTEGER NOT NULL DEFAULT 0,
+    delete_guard_pct INTEGER NOT NULL DEFAULT 10,
     last_verify REAL,
     created_at REAL NOT NULL
 );
@@ -97,6 +99,11 @@ def init() -> None:
     config.ensure_dirs()
     with _write_lock:
         conn().executescript(SCHEMA)
+        cols = {r["name"] for r in conn().execute("PRAGMA table_info(tasks)")}
+        for col, ddl in (("mirror_deletes", "INTEGER NOT NULL DEFAULT 0"),
+                         ("delete_guard_pct", "INTEGER NOT NULL DEFAULT 10")):
+            if col not in cols:
+                conn().execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
         # Runs that were active when the container stopped can never finish.
         conn().execute(
             "UPDATE runs SET status='interrupted', finished_at=?, message=COALESCE(message,'') || ' (app restarted)' "
@@ -124,14 +131,14 @@ def set_setting(key: str, value) -> None:
 # ---------------------------------------------------------------- tasks
 TASK_FIELDS = (
     "name", "local_path", "remote_path", "schedule", "enabled", "excludes", "file_strategy",
-    "skip_thumbnails", "watch", "watch_delay", "verify_days",
+    "skip_thumbnails", "watch", "watch_delay", "verify_days", "mirror_deletes", "delete_guard_pct",
 )
 
 
 def task_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
     d["excludes"] = json.loads(d["excludes"] or "[]")
-    for b in ("enabled", "skip_thumbnails", "watch"):
+    for b in ("enabled", "skip_thumbnails", "watch", "mirror_deletes"):
         d[b] = bool(d[b])
     return d
 
@@ -280,3 +287,24 @@ def reset_task_state(task_id: int) -> None:
     with tx() as c:
         c.execute("DELETE FROM files WHERE task_id=?", (task_id,))
         c.execute("DELETE FROM dirs WHERE task_id=?", (task_id,))
+
+
+def all_known_files(task_id: int) -> list[tuple[str, str, int]]:
+    return [(r["dir"], r["name"], r["size"]) for r in
+            conn().execute("SELECT dir,name,size FROM files WHERE task_id=?", (task_id,))]
+
+
+def forget_paths(task_id: int, files=(), dirs=()) -> None:
+    """Drop deleted files, and whole folders with everything under them, from the state DB."""
+    with tx() as c:
+        c.executemany("DELETE FROM files WHERE task_id=? AND dir=? AND name=?",
+                      [(task_id, d, n) for d, n in files])
+        for d in dirs:
+            c.execute("DELETE FROM files WHERE task_id=? AND (dir=? OR dir LIKE ? ESCAPE '\\')",
+                      (task_id, d, _like_prefix(d)))
+            c.execute("DELETE FROM dirs WHERE task_id=? AND (rel=? OR rel LIKE ? ESCAPE '\\')",
+                      (task_id, d, _like_prefix(d)))
+
+
+def _like_prefix(d: str) -> str:
+    return d.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"

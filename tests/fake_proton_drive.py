@@ -261,6 +261,24 @@ def command(argv):
         out(items); return
     if cmd[0] in ("filesystem", "fs") and cmd[1] in ("upload", "up"):
         return upload(argv[2:])
+    if cmd[0] in ("filesystem", "fs") and cmd[1] == "trash":
+        paths = [a for a in argv[2:] if not a.startswith("-")]
+        targets = []
+        for pth in paths:  # like the real CLI: resolve everything first, any miss fails the command
+            t = rpath(pth)
+            if not t.exists():
+                print(f"Node not found: {t.name}", file=sys.stderr)
+                sys.stderr.flush()
+                sys.exit(1)
+            targets.append(t)
+        trash = ROOT / ".trash"
+        trash.mkdir(exist_ok=True)
+        res = []
+        for t in targets:
+            shutil.move(str(t), str(trash / f"{time.time_ns()}-{t.name}"))
+            res.append({"uid": t.name, "ok": True})
+        sys.stdout.write("[\n" + ",\n".join(json.dumps(r) for r in res) + "\n]\n")
+        return
     if cmd[0] in ("filesystem", "fs") and cmd[1] in ("download", "down"):
         return download(argv[2:])
     print(f"unsupported fake command {argv}", file=sys.stderr)

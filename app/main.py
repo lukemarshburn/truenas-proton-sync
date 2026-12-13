@@ -178,6 +178,8 @@ class TaskIn(BaseModel):
     watch: bool = False
     watch_delay: int = 120
     verify_days: int = 30
+    mirror_deletes: bool = False
+    delete_guard_pct: int = 10
 
 
 def _validate_task(body: TaskIn) -> dict:
@@ -200,6 +202,7 @@ def _validate_task(body: TaskIn) -> dict:
     data["excludes"] = [e.strip() for e in data["excludes"] if e.strip()]
     data["watch_delay"] = max(10, min(86400, data["watch_delay"]))
     data["verify_days"] = max(0, min(3650, data["verify_days"]))
+    data["delete_guard_pct"] = max(0, min(100, data["delete_guard_pct"]))
     return data
 
 
@@ -236,6 +239,7 @@ def delete_task(task_id: int):
 
 class RunIn(BaseModel):
     kind: str = "backup"
+    allow_mass_delete: bool = False
 
 
 @app.post("/api/tasks/{task_id}/run")
@@ -244,7 +248,8 @@ def run_task(task_id: int, body: RunIn):
         raise HTTPException(404)
     if body.kind not in ("backup", "verify", "preview"):
         raise HTTPException(400, "kind must be backup, verify or preview")
-    return {"run_id": sched.enqueue(task_id, body.kind, "manual")}
+    params = {"allow_mass_delete": True} if body.allow_mass_delete else {}
+    return {"run_id": sched.enqueue(task_id, body.kind, "manual", **params)}
 
 
 @app.post("/api/tasks/{task_id}/reset")
